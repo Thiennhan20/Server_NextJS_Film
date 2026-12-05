@@ -164,6 +164,27 @@ function verifySavedSource({ url, ref = '', apid = 0, sig }) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+function computeSessionSignature(sessionId) {
+  const payload = `session-proxy-v1|${String(sessionId || '').trim()}`;
+  return crypto.createHmac('sha256', getProxySigningSecret()).update(payload).digest('base64url');
+}
+
+function signSessionId(sessionId) {
+  const cleanId = String(sessionId || '').trim();
+  if (!cleanId) return '';
+  return computeSessionSignature(cleanId);
+}
+
+function verifySessionId(sessionId, sig) {
+  const cleanId = String(sessionId || '').trim();
+  const cleanSig = String(sig || '').trim();
+  if (!cleanId || !cleanSig) return false;
+  const expected = computeSessionSignature(cleanId);
+  const a = Buffer.from(cleanSig);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 function isPrivateOrReservedIp(address) {
   if (!net.isIP(address)) return true;
   const ip = ipaddr.process(address);
@@ -278,5 +299,7 @@ module.exports = {
   verifyProxyParams,
   signSavedSource,
   verifySavedSource,
+  signSessionId,
+  verifySessionId,
   clearDnsCache,
 };

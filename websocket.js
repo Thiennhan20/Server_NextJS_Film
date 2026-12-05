@@ -9,7 +9,32 @@ const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
 const roomService = require('./services/roomService');
 const streamHistoryService = require('./services/streamHistoryService');
+const bilingualRoomRefreshService = require('./services/bilingualRoomRefreshService');
 const { allowedOrigins } = require('./config/cors');
+
+function deriveWsServerOrigin(socket, room = null) {
+  if (process.env.PUBLIC_SERVER_URL) {
+    return String(process.env.PUBLIC_SERVER_URL).replace(/\/+$/, '');
+  }
+  const candidates = [
+    room?.stream_url,
+    room?.bilingual_data?.viCandidates?.[0]?.proxiedUrl,
+    room?.bilingual_data?.enCandidates?.[0]?.proxiedUrl,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.includes('/api/bilingual/')) {
+      try {
+        return new URL(raw).origin;
+      } catch {
+        // ignore invalid URL
+      }
+    }
+  }
+  const host = socket?.handshake?.headers?.['x-forwarded-host'] || socket?.handshake?.headers?.host || 'localhost:3001';
+  const protoRaw = socket?.handshake?.headers?.['x-forwarded-proto'] || 'http';
+  const proto = String(protoRaw).split(',')[0].trim() || 'http';
+  return `${proto}://${host}`;
+}
 
 const GRACE_PERIOD_MS = 30000;   // 30 seconds
 const HEARTBEAT_TIMEOUT_MS = 45000; // 45 seconds (3 missed heartbeats)
@@ -309,6 +334,7 @@ function initializeWebSocket(server) {
 
       // Host gets stream_url, viewer gets it via WebSocket (needed for HLS.js)
       roomStatus.stream_url = room.stream_url;
+      roomStatus.bilingual_data = room.bilingual_data || null;
 
       socket.emit('ROOM_STATUS', roomStatus);
 
@@ -384,7 +410,7 @@ function initializeWebSocket(server) {
 
     // ─── HOST-ONLY: CHANGE (stream URL) ─────────────────────
 
-    socket.on('CHANGE', async ({ stream_url, title, current_episode }) => {
+    socket.on('CHANGE', async ({ stream_url, title, current_episode, bilingual_data }) => {
       if (!currentRoomId) return;
       if (!await roomService.isHost(currentRoomId, socket.userId)) return;
 
@@ -398,7 +424,35 @@ function initializeWebSocket(server) {
         return;
       }
 
-      await roomService.updateStream(currentRoomId, stream_url, title, { currentEpisode: current_episode });
+      let effectiveStreamUrl = stream_url;
+      let effectiveBilingualData = room.audio === 'bilingual' && bilingual_data !== undefined
+        ? roomService.sanitizeBilingualData(bilingual_data)
+        : undefined;
+
+      if (room.audio === 'bilingual' && effectiveBilingualData?.bilingualMeta?.needsProxy) {
+        try {
+          const wrapped = bilingualRoomRefreshService.wrapRoomBilingualStream({
+            roomId: currentRoomId,
+            streamUrl: effectiveStreamUrl,
+            bilingualData: effectiveBilingualData,
+            movieId: room.movie_id || '',
+            contentType: room.content_type || '',
+            season: room.season,
+            episode: current_episode || room.current_episode,
+            serverOrigin: deriveWsServerOrigin(socket, room),
+            io,
+          });
+          effectiveStreamUrl = wrapped.streamUrl;
+          effectiveBilingualData = wrapped.bilingualData;
+        } catch (wrapErr) {
+          console.warn('[WP] Failed to wrap changed bilingual stream:', wrapErr?.message || wrapErr);
+        }
+      }
+
+      await roomService.updateStream(currentRoomId, effectiveStreamUrl, title, {
+        currentEpisode: current_episode,
+        ...(effectiveBilingualData !== undefined ? { bilingualData: effectiveBilingualData } : {}),
+      });
 
       try {
         await streamHistoryService.recordCreatedStream({
@@ -412,16 +466,40 @@ function initializeWebSocket(server) {
           season: room.season,
           episode: current_episode || room.current_episode,
           episodePlaylist: room.episode_playlist || [],
+          bilingualMeta: effectiveBilingualData?.bilingualMeta || null,
         });
       } catch (historyError) {
         console.error('[WP] Record stream history error:', historyError);
       }
 
       wpNamespace.to(`room:${currentRoomId}`).emit('CHANGE', {
-        stream_url,
+        stream_url: effectiveStreamUrl,
         title: title || '',
         current_episode: current_episode || null,
+        ...(effectiveBilingualData !== undefined ? { bilingual_data: effectiveBilingualData } : {}),
       });
+    });
+
+    // ─── ALL MEMBERS: REFRESH_STREAM (silent bilingual renewal) ──
+
+    socket.on('REFRESH_STREAM', async (payload = {}) => {
+      if (!currentRoomId) return;
+      try {
+        const room = await roomService.getRoom(currentRoomId);
+        if (!room || room.audio !== 'bilingual') return;
+        const isHostUser = String(room.host_id) === String(socket.userId);
+        const forceDifferentProvider = isHostUser && Boolean(payload?.force_different_provider);
+        const reason = typeof payload?.reason === 'string' ? payload.reason.slice(0, 60) : 'client_refresh';
+        await bilingualRoomRefreshService.refreshBilingualRoomStream({
+          roomId: currentRoomId,
+          serverOrigin: deriveWsServerOrigin(socket, room),
+          io,
+          reason,
+          forceDifferentProvider,
+        });
+      } catch (refreshError) {
+        console.error('[WP] REFRESH_STREAM error:', refreshError?.message || refreshError);
+      }
     });
 
     // ─── HOST-ONLY: KICK ────────────────────────────────────

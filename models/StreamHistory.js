@@ -15,6 +15,7 @@ const streamHistorySchema = new mongoose.Schema({
   lastCreatedAt: { type: Date, default: Date.now },
   episodePlaylist: { type: Array, default: [] },
   poster: { type: String, default: '' },
+  bilingualMeta: { type: mongoose.Schema.Types.Mixed, default: null },
 }, { timestamps: true });
 
 streamHistorySchema.index({ userId: 1, streamKey: 1 }, { unique: true });

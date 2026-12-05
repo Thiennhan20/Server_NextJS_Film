@@ -37,6 +37,7 @@ function toClientItem(doc) {
     last_created_at: doc.lastCreatedAt,
     episode_playlist: doc.episodePlaylist || [],
     poster: doc.poster || '',
+    bilingual_meta: doc.bilingualMeta || null,
   };
 }
 
@@ -67,26 +68,39 @@ async function recordCreatedStream({
   episode,
   episodePlaylist,
   poster,
+  bilingualMeta,
 }) {
   const cleanedStreamUrl = sanitizeText(streamUrl, 3000);
-  if (!hostId || !cleanedStreamUrl) return null;
+  const cleanMovieId = sanitizeText(movieId, 80);
+  const cleanAudio = sanitizeText(audio, 40);
+  const normalizedAudio = /^bilingual(?:-|$)/i.test(cleanAudio) ? 'bilingual' : cleanAudio;
+  if (!hostId || (!cleanedStreamUrl && !(normalizedAudio === 'bilingual' && cleanMovieId))) return null;
 
   const now = new Date();
-  const streamKey = getStreamKey(cleanedStreamUrl);
   const sanitizedContentType = contentType === 'tvshow' ? 'tvshow' : contentType === 'movie' ? 'movie' : '';
+  const normSeason = normalizeNumber(season);
+  const normEpisode = normalizeNumber(episode);
+  const streamKey =
+    normalizedAudio === 'bilingual' && cleanMovieId
+      ? getStreamKey(`bilingual:${sanitizedContentType}:${cleanMovieId}:${normSeason || 1}:${normEpisode || 1}`)
+      : getStreamKey(cleanedStreamUrl);
 
   const updates = {
     roomId: sanitizeText(roomId, 80),
     title: sanitizeText(title, 300),
-    streamUrl: cleanedStreamUrl,
-    movieId: sanitizeText(movieId, 80),
-    audio: sanitizeText(audio, 40),
+    streamUrl: cleanedStreamUrl || `bilingual://${cleanMovieId}`,
+    movieId: cleanMovieId,
+    audio: normalizedAudio,
     contentType: sanitizedContentType,
-    season: normalizeNumber(season),
-    episode: normalizeNumber(episode),
+    season: normSeason,
+    episode: normEpisode,
     lastCreatedAt: now,
     poster: sanitizeText(poster, 600),
   };
+
+  if (bilingualMeta && typeof bilingualMeta === 'object') {
+    updates.bilingualMeta = bilingualMeta;
+  }
 
   if (Array.isArray(episodePlaylist) && episodePlaylist.length > 0) {
     updates.episodePlaylist = episodePlaylist;

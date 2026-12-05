@@ -25,20 +25,11 @@ function applyPublicHlsCorsHeaders(res) {
 }
 
 /**
- * Shared HTTP handler for proxying HLS playlists, byte-range segments, and subtitles.
+ * Execute a proxy fetcher and stream/send its normalized asset payload with shared CORS and abort cleanup.
  */
-async function handleHlsProxyRequest(req, res, { errorLabel = 'HLS proxy error' } = {}) {
-  const targetUrl = String(req.query.url || '').trim();
-  const customRef = String(req.query.ref || '').trim();
-  const fixAudioPid = Number(req.query.apid) || 0;
-  const exp = Number(req.query.exp) || 0;
-  const sig = String(req.query.sig || '').trim();
-  const rangeHeader = String(req.headers?.range || '').trim();
-  if (!targetUrl) {
-    return res.status(400).send('Missing url parameter');
-  }
-
+async function handleProxiedAsset(req, res, fetcher, { errorLabel = 'HLS proxy error' } = {}) {
   const serverOrigin = `${req.protocol || 'http'}://${req.get('host') || 'localhost:3001'}`;
+  const rangeHeader = String(req.headers?.range || '').trim();
   const abortController = new AbortController();
   let clientClosed = false;
   const onResClose = () => {
@@ -52,13 +43,8 @@ async function handleHlsProxyRequest(req, res, { errorLabel = 'HLS proxy error' 
   }
 
   try {
-    const proxied = await bilingualProviderService.proxyHlsAsset({
-      targetUrl,
-      customRef,
-      fixAudioPid,
+    const proxied = await fetcher({
       serverOrigin,
-      exp,
-      sig,
       rangeHeader,
       signal: abortController.signal,
     });
@@ -162,7 +148,40 @@ async function handleHlsProxyRequest(req, res, { errorLabel = 'HLS proxy error' 
   }
 }
 
+/**
+ * Shared HTTP handler for proxying HLS playlists, byte-range segments, and subtitles.
+ */
+async function handleHlsProxyRequest(req, res, { errorLabel = 'HLS proxy error' } = {}) {
+  const targetUrl = String(req.query.url || '').trim();
+  const customRef = String(req.query.ref || '').trim();
+  const fixAudioPid = Number(req.query.apid) || 0;
+  const exp = Number(req.query.exp) || 0;
+  const sig = String(req.query.sig || '').trim();
+  if (!targetUrl) {
+    return res.status(400).send('Missing url parameter');
+  }
+
+  return handleProxiedAsset(
+    req,
+    res,
+    ({ serverOrigin, rangeHeader, signal }) =>
+      bilingualProviderService.proxyHlsAsset({
+        targetUrl,
+        customRef,
+        fixAudioPid,
+        serverOrigin,
+        exp,
+        sig,
+        rangeHeader,
+        signal,
+      }),
+    { errorLabel }
+  );
+}
+
 module.exports = {
   handleHlsProxyRequest,
+  handleProxiedAsset,
+  applyPublicHlsCorsHeaders,
 };
 

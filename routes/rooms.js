@@ -14,10 +14,20 @@ const roomService = require('../services/roomService');
 const streamHistoryService = require('../services/streamHistoryService');
 const redisClient = require('../config/redis');
 const notificationService = require('../services/notificationService');
+const bilingualRoomRefreshService = require('../services/bilingualRoomRefreshService');
 const User = require('../models/User');
 
-const COMMUNITY_PICKS_CACHE_KEY = 'cache:community_picks';
+const COMMUNITY_PICKS_CACHE_KEY = 'cache:community_picks_v2';
 const COMMUNITY_PICKS_TTL = 8 * 3600; // 8 hours (28,800 seconds)
+
+function getServerOrigin(req) {
+  return `${req.protocol || 'http'}://${req.get('host') || 'localhost:3001'}`;
+}
+
+function normalizeAudioFlag(audio) {
+  const clean = String(audio || '').trim();
+  return /^bilingual(?:-|$)/i.test(clean) ? 'bilingual' : clean;
+}
 
 // ─── GET /api/rooms/public — Public listing (no auth required) ──
 router.get('/public', async (req, res) => {
@@ -37,6 +47,7 @@ router.get('/public', async (req, res) => {
       created_at: r.created_at,
       ttl_seconds: r.ttl_seconds,
       content_type: r.content_type || '',
+      audio: r.audio || '',
       season: r.season || null,
       current_episode: r.current_episode || null,
       movie_id: r.movie_id || '',
@@ -98,7 +109,8 @@ router.get('/community-picks', async (req, res) => {
           type: { $first: { $cond: [{ $eq: ['$isTVShow', true] }, 'tvshow', 'movie'] } },
           season: { $first: '$season' },
           episode: { $first: '$episode' },
-          audio: { $first: '$audio' }
+          audio: { $first: '$audio' },
+          bilingualMeta: { $first: '$bilingualMeta' }
         }
       },
       { $sample: { size: 10 } }
@@ -112,17 +124,29 @@ router.get('/community-picks', async (req, res) => {
       return url;
     };
 
-    let combined = wpPicks.map(p => ({
-      id: `pick-${p.contentId || p.title}`,
-      movieId: String(p.contentId || ''),
-      title: p.title,
-      poster: cleanPoster(p.poster),
-      streamUrl: p.streamUrl,
-      type: p.type || 'movie',
-      season: p.season ?? null,
-      episode: p.episode ?? null,
-      audio: p.audio || ''
-    }));
+    const normalizeCommunityPick = (p, rawId) => {
+      const audio = normalizeAudioFlag(p.audio);
+      const movieId = String(rawId || '');
+      if (audio === 'bilingual' && !/^\d+$/.test(movieId)) {
+        return null;
+      }
+      return {
+        id: `pick-${movieId || p.title}`,
+        movieId,
+        title: p.title,
+        poster: cleanPoster(p.poster),
+        streamUrl: p.streamUrl,
+        type: p.type || 'movie',
+        season: p.season ?? null,
+        episode: p.episode ?? null,
+        audio,
+        bilingualMeta: audio === 'bilingual' ? (p.bilingualMeta || null) : null,
+      };
+    };
+
+    let combined = wpPicks
+      .map(p => normalizeCommunityPick(p, p.contentId))
+      .filter(Boolean);
 
     // 2. If fewer than 10, fill in from StreamHistory
     if (combined.length < 10) {
@@ -145,25 +169,19 @@ router.get('/community-picks', async (req, res) => {
             type: { $first: { $cond: [{ $eq: ['$contentType', 'tvshow'] }, 'tvshow', 'movie'] } },
             season: { $first: '$season' },
             episode: { $first: '$episode' },
-            audio: { $first: '$audio' }
+            audio: { $first: '$audio' },
+            bilingualMeta: { $first: '$bilingualMeta' }
           }
         }
       ]);
 
       for (const sh of shPicks) {
         if (!seenTitles.has(sh.title.toLowerCase()) && combined.length < 10) {
-          seenTitles.add(sh.title.toLowerCase());
-          combined.push({
-            id: `pick-${sh.movieId || sh.title}`,
-            movieId: String(sh.movieId || ''),
-            title: sh.title,
-            poster: cleanPoster(sh.poster),
-            streamUrl: sh.streamUrl,
-            type: sh.type || 'movie',
-            season: sh.season ?? null,
-            episode: sh.episode ?? null,
-            audio: sh.audio || ''
-          });
+          const item = normalizeCommunityPick(sh, sh.movieId);
+          if (item) {
+            seenTitles.add(sh.title.toLowerCase());
+            combined.push(item);
+          }
         }
       }
     }
@@ -265,8 +283,9 @@ router.delete('/history/:historyId', auth, async (req, res) => {
 
 router.post('/', auth, async (req, res) => {
   try {
-    const { title, stream_url, movie_id, audio, content_type, season, episode, episode_playlist, poster, password } = req.body;
+    const { title, stream_url, movie_id, audio, content_type, season, episode, episode_playlist, bilingual_data, poster, password } = req.body;
     const userId = req.user; // From auth middleware
+    const normalizedAudio = normalizeAudioFlag(audio);
 
     // Validate stream URL if provided
     if (stream_url && !roomService.isValidStreamUrl(stream_url)) {
@@ -280,6 +299,9 @@ router.post('/', auth, async (req, res) => {
     const user = await User.findById(userId).select('name avatar');
     const hostName = user?.name || 'Host';
     const hostAvatar = user?.avatar || '';
+    const sanitizedBilingualData = normalizedAudio === 'bilingual'
+      ? roomService.sanitizeBilingualData(bilingual_data)
+      : null;
 
     const result = await roomService.createRoom({
       hostId: userId,
@@ -288,11 +310,12 @@ router.post('/', auth, async (req, res) => {
       streamUrl: stream_url || '',
       title: title || '',
       movieId: movie_id || '',
-      audio: audio || '',
+      audio: normalizedAudio,
       contentType: content_type || '',
       season: season || '',
       episode: episode || '',
       episodePlaylist: episode_playlist || [],
+      bilingualData: sanitizedBilingualData,
       poster: poster || '',
       password: password ? String(password).trim() : null,
     });
@@ -311,19 +334,43 @@ router.post('/', auth, async (req, res) => {
       });
     }
 
+    let effectiveStreamUrl = stream_url || '';
+    let effectiveBilingualData = sanitizedBilingualData;
+    if (normalizedAudio === 'bilingual' && sanitizedBilingualData?.bilingualMeta?.needsProxy) {
+      try {
+        const wrapped = bilingualRoomRefreshService.wrapRoomBilingualStream({
+          roomId: result.roomId,
+          streamUrl: effectiveStreamUrl,
+          bilingualData: sanitizedBilingualData,
+          movieId: movie_id || '',
+          contentType: content_type || '',
+          season,
+          episode,
+          serverOrigin: getServerOrigin(req),
+          io: req.app.get('io'),
+        });
+        effectiveStreamUrl = wrapped.streamUrl;
+        effectiveBilingualData = wrapped.bilingualData;
+        await roomService.refreshStream(result.roomId, effectiveStreamUrl, effectiveBilingualData);
+      } catch (wrapErr) {
+        console.warn('Unable to wrap bilingual stream in session proxy:', wrapErr?.message || wrapErr);
+      }
+    }
+
     try {
       await streamHistoryService.recordCreatedStream({
         hostId: userId,
         roomId: result.roomId,
         title: title || '',
-        streamUrl: stream_url || '',
+        streamUrl: stream_url || effectiveStreamUrl || '',
         movieId: movie_id || '',
-        audio: audio || '',
+        audio: normalizedAudio,
         contentType: content_type || '',
         season,
         episode,
         episodePlaylist: episode_playlist || [],
         poster: poster || '',
+        bilingualMeta: effectiveBilingualData?.bilingualMeta || null,
       });
     } catch (historyError) {
       console.error('Record stream history error:', historyError);
@@ -332,6 +379,7 @@ router.post('/', auth, async (req, res) => {
     res.status(201).json({
       room_id: result.roomId,
       room_link: `/streaming-room?room=${result.roomId}`,
+      stream_url: effectiveStreamUrl,
       expires_at: result.expiresAt,
       has_password: Boolean(result.hasPassword),
     });
@@ -380,6 +428,7 @@ router.get('/:id', auth, async (req, res) => {
     const isHostUser = Boolean(room.host_id && userId && String(room.host_id) === String(userId));
     if (isHostUser) {
       response.stream_url = room.stream_url;
+      response.bilingual_data = room.bilingual_data || null;
       response.is_host = true;
       if (room.has_password && room.pin) {
         response.pin = room.pin;
@@ -466,7 +515,7 @@ router.patch('/:id/stream', auth, async (req, res) => {
   try {
     const roomId = req.params.id.toUpperCase();
     const userId = req.user;
-    const { stream_url, title, current_episode } = req.body;
+    const { stream_url, title, current_episode, bilingual_data } = req.body;
 
     // Validate stream URL
     if (!stream_url || !roomService.isValidStreamUrl(stream_url)) {
@@ -490,8 +539,36 @@ router.patch('/:id/stream', auth, async (req, res) => {
       });
     }
 
+    let effectiveStreamUrl = stream_url;
+    let effectiveBilingualData = room.audio === 'bilingual' && bilingual_data !== undefined
+      ? roomService.sanitizeBilingualData(bilingual_data)
+      : undefined;
+
+    if (room.audio === 'bilingual' && effectiveBilingualData?.bilingualMeta?.needsProxy) {
+      try {
+        const wrapped = bilingualRoomRefreshService.wrapRoomBilingualStream({
+          roomId,
+          streamUrl: effectiveStreamUrl,
+          bilingualData: effectiveBilingualData,
+          movieId: room.movie_id || '',
+          contentType: room.content_type || '',
+          season: room.season,
+          episode: current_episode || room.current_episode,
+          serverOrigin: getServerOrigin(req),
+          io: req.app.get('io'),
+        });
+        effectiveStreamUrl = wrapped.streamUrl;
+        effectiveBilingualData = wrapped.bilingualData;
+      } catch (wrapErr) {
+        console.warn('Unable to wrap updated bilingual stream:', wrapErr?.message || wrapErr);
+      }
+    }
+
     // Update stream in Redis
-    await roomService.updateStream(roomId, stream_url, title, { currentEpisode: current_episode });
+    await roomService.updateStream(roomId, effectiveStreamUrl, title, {
+      currentEpisode: current_episode,
+      ...(effectiveBilingualData !== undefined ? { bilingualData: effectiveBilingualData } : {}),
+    });
 
     try {
       await streamHistoryService.recordCreatedStream({
@@ -505,6 +582,7 @@ router.patch('/:id/stream', auth, async (req, res) => {
         season: room.season,
         episode: current_episode || room.current_episode,
         episodePlaylist: room.episode_playlist || [],
+        bilingualMeta: effectiveBilingualData?.bilingualMeta || null,
       });
     } catch (historyError) {
       console.error('Record stream history error:', historyError);
@@ -515,16 +593,53 @@ router.patch('/:id/stream', auth, async (req, res) => {
     if (io) {
       const watchPartyNamespace = io.of ? io.of('/watch-party') : io;
       watchPartyNamespace.to(`room:${roomId}`).emit('CHANGE', {
-        stream_url,
+        stream_url: effectiveStreamUrl,
         title: title || room.title,
         current_episode: current_episode || room.current_episode,
+        ...(effectiveBilingualData !== undefined ? { bilingual_data: effectiveBilingualData } : {}),
       });
     }
 
-    res.json({ message: 'Stream updated successfully.' });
+    res.json({ message: 'Stream updated successfully.', stream_url: effectiveStreamUrl });
   } catch (error) {
     console.error('Update stream error:', error);
     res.status(500).json({ error: 'Failed to update stream.' });
+  }
+});
+
+// ─── POST /api/rooms/:id/refresh-stream — Gia hạn link song ngữ không ngắt quãng ──
+
+router.post('/:id/refresh-stream', auth, async (req, res) => {
+  try {
+    const roomId = req.params.id.toUpperCase();
+    const userId = String(req.user || '');
+    const room = await roomService.getRoom(roomId);
+    if (!room) {
+      return res.status(404).json({ error: 'Room not found or has expired.' });
+    }
+    const members = await roomService.getRoomMembers(roomId);
+    const isHostUser = String(room.host_id) === userId;
+    const isMember = isHostUser || members.some((m) => String(m) === userId);
+    if (!isMember) {
+      return res.status(403).json({ error: 'You are not a member of this room.' });
+    }
+
+    const forceDifferentProvider = isHostUser && Boolean(req.body?.force_different_provider);
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 60) : 'client_refresh';
+    const result = await bilingualRoomRefreshService.refreshBilingualRoomStream({
+      roomId,
+      serverOrigin: getServerOrigin(req),
+      io: req.app.get('io'),
+      reason,
+      forceDifferentProvider,
+    });
+    if (!result.ok) {
+      return res.status(502).json({ ok: false, error: result.error || 'Refresh failed' });
+    }
+    return res.json(result);
+  } catch (error) {
+    console.error('Refresh room stream error:', error);
+    return res.status(500).json({ ok: false, error: 'Failed to refresh room stream.' });
   }
 });
 

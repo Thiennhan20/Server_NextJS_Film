@@ -11,6 +11,7 @@
 
 const redis = require('../config/redis');
 const bcrypt = require('bcrypt');
+const bilingualSessionProxyService = require('./bilingualSessionProxyService');
 
 const ROOM_TTL = 21600; // 6 hours in seconds
 const MAX_USERS = 2;
@@ -119,6 +120,102 @@ function sanitizeEpisodePlaylist(playlist) {
     .sort((a, b) => a.episode_number - b.episode_number);
 }
 
+function sanitizeSubtitleCandidate(item) {
+  if (!item || typeof item !== 'object') return null;
+  const rawUrl = sanitizeShortText(item.url, 2000);
+  if (!rawUrl || !isValidStreamUrl(rawUrl)) return null;
+  const proxiedUrl = sanitizeShortText(item.proxiedUrl, 2500);
+  const lang = item.lang === 'vi' ? 'vi' : 'en';
+  return {
+    id: sanitizeShortText(item.id, 120),
+    lang,
+    label: sanitizeShortText(item.label, 120),
+    url: rawUrl,
+    ...(proxiedUrl && isValidStreamUrl(proxiedUrl) ? { proxiedUrl } : {}),
+    referer: sanitizeShortText(item.referer, 500),
+    ...(Number.isFinite(Number(item.expiresAt)) && Number(item.expiresAt) > 0
+      ? { expiresAt: Number(item.expiresAt) }
+      : {}),
+    ...(Number.isFinite(Number(item.autoOffsetSec))
+      ? { autoOffsetSec: Number(item.autoOffsetSec) }
+      : {}),
+    ...(item.sourceSig ? { sourceSig: sanitizeShortText(item.sourceSig, 128) } : {}),
+  };
+}
+
+function sanitizeSavedSubMeta(item) {
+  if (!item || typeof item !== 'object') return null;
+  const url = sanitizeShortText(item.url, 2000);
+  if (!url || !isValidStreamUrl(url)) return null;
+  return {
+    id: sanitizeShortText(item.id, 120),
+    label: sanitizeShortText(item.label, 120),
+    url,
+    referer: sanitizeShortText(item.referer, 500),
+    autoOffsetSec: Number.isFinite(Number(item.autoOffsetSec)) ? Number(item.autoOffsetSec) : 0,
+    ...(item.sourceSig ? { sourceSig: sanitizeShortText(item.sourceSig, 128) } : {}),
+  };
+}
+
+function sanitizeBilingualMeta(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  const rawUrl = sanitizeShortText(meta.rawUrl, 2000);
+  if (!rawUrl || !isValidStreamUrl(rawUrl)) return null;
+  return {
+    rawUrl,
+    referer: sanitizeShortText(meta.referer, 500),
+    needsProxy: Boolean(meta.needsProxy),
+    apid: Number.isFinite(Number(meta.apid)) ? Number(meta.apid) : 0,
+    ...(meta.sourceSig ? { sourceSig: sanitizeShortText(meta.sourceSig, 128) } : {}),
+    quality: sanitizeShortText(meta.quality, 40),
+    provider: sanitizeShortText(meta.provider, 60),
+    originGroup: sanitizeShortText(meta.originGroup, 60),
+    originalLanguage: sanitizeShortText(meta.originalLanguage, 20),
+    expiresAt: Number.isFinite(Number(meta.expiresAt)) ? Number(meta.expiresAt) : 0,
+    viSub: sanitizeSavedSubMeta(meta.viSub),
+    enSub: sanitizeSavedSubMeta(meta.enSub),
+  };
+}
+
+function sanitizeBilingualData(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const viCandidates = Array.isArray(raw.viCandidates)
+    ? raw.viCandidates.slice(0, 6).map(sanitizeSubtitleCandidate).filter(Boolean)
+    : [];
+  const enCandidates = Array.isArray(raw.enCandidates)
+    ? raw.enCandidates.slice(0, 6).map(sanitizeSubtitleCandidate).filter(Boolean)
+    : [];
+  const bilingualMeta = sanitizeBilingualMeta(raw.bilingualMeta);
+  const expiresAt = Number.isFinite(Number(raw.expiresAt)) && Number(raw.expiresAt) > 0
+    ? Number(raw.expiresAt)
+    : (bilingualMeta?.expiresAt || 0);
+
+  if (viCandidates.length === 0 && enCandidates.length === 0 && !bilingualMeta) {
+    return null;
+  }
+
+  return {
+    viCandidates,
+    enCandidates,
+    bilingualMeta,
+    ...(expiresAt > 0 ? { expiresAt } : {}),
+    ...(raw.originalLanguage ? { originalLanguage: sanitizeShortText(raw.originalLanguage, 20) } : {}),
+    ...(raw.sessionId ? { sessionId: sanitizeShortText(raw.sessionId, 80) } : {}),
+    ...(raw.cutKey ? { cutKey: sanitizeShortText(raw.cutKey, 120) } : {}),
+  };
+}
+
+function parseBilingualData(value) {
+  if (!value) return null;
+  if (typeof value === 'object') return sanitizeBilingualData(value);
+  if (typeof value !== 'string') return null;
+  try {
+    return sanitizeBilingualData(JSON.parse(value));
+  } catch {
+    return null;
+  }
+}
+
 function parseEpisodePlaylist(value) {
   if (!value) return [];
   if (Array.isArray(value)) return sanitizeEpisodePlaylist(value);
@@ -208,7 +305,7 @@ async function normalizeEmptyRoomStatus(roomId, roomData = null, memberCount = n
  * @param {string} params.title - Movie/show title
  * @returns {{ success: boolean, roomId?: string, error?: string }}
  */
-async function createRoom({ hostId, hostName, hostAvatar, streamUrl, title, movieId, audio, contentType, season, episode, episodePlaylist, poster, password }) {
+async function createRoom({ hostId, hostName, hostAvatar, streamUrl, title, movieId, audio, contentType, season, episode, episodePlaylist, bilingualData, poster, password }) {
   // Check capacity limit
   const activeCount = await countActiveRooms();
   if (activeCount >= MAX_CONCURRENT_ROOMS) {
@@ -253,6 +350,7 @@ async function createRoom({ hostId, hostName, hostAvatar, streamUrl, title, movi
   const sanitizedSeason = Number.isFinite(Number(season)) && Number(season) > 0 ? String(Number(season)) : '';
   const sanitizedEpisode = Number.isFinite(Number(episode)) && Number(episode) > 0 ? String(Number(episode)) : '';
   const sanitizedPlaylist = sanitizeEpisodePlaylist(episodePlaylist);
+  const sanitizedBilingualData = sanitizeBilingualData(bilingualData);
   const sanitizedContentType = inferContentType(contentType, title, sanitizedSeason, sanitizedEpisode, sanitizedPlaylist);
   const roomData = {
     host_id: hostId,
@@ -267,6 +365,7 @@ async function createRoom({ hostId, hostName, hostAvatar, streamUrl, title, movi
     season: sanitizedSeason,
     current_episode: sanitizedEpisode,
     episode_playlist: JSON.stringify(sanitizedPlaylist),
+    bilingual_data: sanitizedBilingualData ? JSON.stringify(sanitizedBilingualData) : '',
     status: 'WAITING',
     created_at: String(now),
     max_users: String(MAX_USERS),
@@ -324,6 +423,7 @@ async function getRoom(roomId) {
     season: data.season ? parseInt(data.season) || null : null,
     current_episode: data.current_episode ? parseInt(data.current_episode) || null : null,
     episode_playlist: parseEpisodePlaylist(data.episode_playlist),
+    bilingual_data: parseBilingualData(data.bilingual_data),
     status: normalized?.status || data.status || 'WAITING',
     created_at: parseInt(data.created_at) || 0,
     max_users: parseInt(data.max_users) || MAX_USERS,
@@ -342,6 +442,7 @@ async function getRoom(roomId) {
  * @param {string} roomId
  */
 async function deleteRoom(roomId) {
+  bilingualSessionProxyService.deleteSessionByRoom(roomId);
   await redis.del(`room:${roomId}`);
   await redis.del(`room:${roomId}:users`);
   await redis.del(`room:${roomId}:grace`);
@@ -497,6 +598,27 @@ async function updateStream(roomId, streamUrl, title, metadata = {}) {
   if (Number.isFinite(Number(metadata.currentEpisode)) && Number(metadata.currentEpisode) > 0) {
     fields.current_episode = String(Number(metadata.currentEpisode));
   }
+  if (metadata.bilingualData !== undefined) {
+    const cleanBilingual = sanitizeBilingualData(metadata.bilingualData);
+    fields.bilingual_data = cleanBilingual ? JSON.stringify(cleanBilingual) : '';
+  }
+  await updateRoom(roomId, fields);
+}
+
+/**
+ * Refresh stream URL / bilingual tokens in place without resetting playback status or position.
+ * @param {string} roomId
+ * @param {string} streamUrl
+ * @param {Object|null} bilingualData
+ */
+async function refreshStream(roomId, streamUrl, bilingualData) {
+  const fields = {
+    stream_url: streamUrl,
+  };
+  if (bilingualData !== undefined) {
+    const cleanBilingual = sanitizeBilingualData(bilingualData);
+    fields.bilingual_data = cleanBilingual ? JSON.stringify(cleanBilingual) : '';
+  }
   await updateRoom(roomId, fields);
 }
 
@@ -597,6 +719,7 @@ async function listActiveRooms() {
         host_id: data.host_id,
         host_name: data.host_name || 'Host',
         host_avatar: data.host_avatar || '',
+        audio: data.audio || '',
         content_type: inferContentType(data.content_type, data.title, data.season, data.current_episode, null),
         season: data.season ? parseInt(data.season) || null : null,
         current_episode: data.current_episode ? parseInt(data.current_episode) || null : null,
@@ -768,6 +891,7 @@ module.exports = {
   endGracePeriod,
   isInGracePeriod,
   updateStream,
+  refreshStream,
   updateEpisodePlaylist,
   updatePosition,
   updateStatus,
@@ -777,6 +901,8 @@ module.exports = {
   verifyRoomPassword,
   getRoomPasswordHash,
   isValidStreamUrl,
+  sanitizeBilingualData,
+  parseBilingualData,
   ROOM_TTL,
   MAX_USERS,
   MAX_CONCURRENT_ROOMS,

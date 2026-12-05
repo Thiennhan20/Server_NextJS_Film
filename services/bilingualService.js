@@ -2732,7 +2732,7 @@ function buildReusableSavedSubRun(savedVi, savedEn, cleanOrigin) {
  * 3. Refresh targeted saved/hinted provider (~1.5-3s), reusing live saved subs first when available.
  * 4. Fall back to full resolveBilingualSources(), reusing TMDB context & clean Step 3 runs.
  */
-async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, episode = 1, savedMeta, serverOrigin }) {
+async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, episode = 1, savedMeta, serverOrigin, forceRefresh = false }) {
   const startedAt = Date.now();
   const mediaType = type === 'tv' ? 'tv' : 'movie';
   const cleanId = String(tmdbId || '').trim();
@@ -2743,8 +2743,8 @@ async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, e
   const redisKey = buildRedisResolveKey(mediaType, cleanId, normSeason, normEpisode);
   const hintKey = buildRedisHintKey(mediaType, cleanId, normSeason, normEpisode);
 
-  // 1) Warm full cache hit (RAM / Redis) — returns cached strict ready/empty result immediately
-  const cached = await readCachedPayload({ cacheKey, redisKey, cleanOrigin });
+  // 1) Warm full cache hit (RAM / Redis) — returns cached strict ready/empty result immediately unless forceRefresh is set
+  const cached = forceRefresh ? null : await readCachedPayload({ cacheKey, redisKey, cleanOrigin });
   if (cached) {
     if (cached.available && cached.isBilingualReady) {
       return { ...cached, quickChecked: false, totalMs: Date.now() - startedAt };
@@ -2755,7 +2755,7 @@ async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, e
   }
 
   const rawUrl = typeof savedMeta?.rawUrl === 'string' ? savedMeta.rawUrl.trim() : '';
-  const quickInflightKey = `${cacheKey}|${rawUrl}`;
+  const quickInflightKey = `${cacheKey}|${rawUrl}${forceRefresh ? '|force' : ''}`;
   if (quickInflightRequests.has(quickInflightKey)) {
     return quickInflightRequests.get(quickInflightKey);
   }
@@ -2779,7 +2779,7 @@ async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, e
 
     let reusableSubRun = null;
 
-    if (hasTrustedSavedMeta && hasValidRaw && hasAcceptableSavedHeight) {
+    if (hasTrustedSavedMeta && (forceRefresh || (hasValidRaw && hasAcceptableSavedHeight))) {
       const videoUrlExp = extractUrlTokenExpiryMs(rawUrl);
       const savedExpiresAt = Number(savedMeta.expiresAt) || 0;
       const viExp = extractUrlTokenExpiryMs(savedVi.url);
@@ -2788,7 +2788,7 @@ async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, e
       const expiries = [savedExpiresAt, videoUrlExp, viExp, enExp].filter((x) => x > 0);
       const minExp = expiries.length > 0 ? Math.min(...expiries) : 0;
 
-      const isVideoExplicitExpired = effectiveVideoExp > 0 && !isExpiryStillFresh(effectiveVideoExp);
+      const isVideoExplicitExpired = forceRefresh || (effectiveVideoExp > 0 && !isExpiryStillFresh(effectiveVideoExp));
 
       const [videoProbe, viProbe, enProbe] = await Promise.all([
         isVideoExplicitExpired
@@ -3002,4 +3002,5 @@ module.exports = {
   getBilingualAvailability,
   resolveBilingualSources,
   quickCheckBilingualSource,
+  extractUrlTokenExpiryMs,
 };

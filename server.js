@@ -41,6 +41,7 @@ app.use(compression({
     const urlPath = req.path || req.originalUrl || '';
     if (
       urlPath.startsWith('/api/bilingual/hls-proxy') ||
+      urlPath.startsWith('/api/bilingual/session/') ||
       urlPath.startsWith('/api/provider-resolver/hls-proxy')
     ) {
       return false;
