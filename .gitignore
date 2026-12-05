@@ -5,7 +5,16 @@ node_modules/
 # Ignore config folder
 #config/
 
-# Ignore test files
+# Ignore test files & folders
+test/
+*.test.js
+test-*.js
 test-ping-only.js
 test-redis.js
 test-room-service.js
+
+# Logs & coverage
+*.log
+npm-debug.log*
+coverage/
+.nyc_output/

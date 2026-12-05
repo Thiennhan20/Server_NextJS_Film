@@ -35,9 +35,16 @@ app.use(helmet({
 }));
 app.disable('x-powered-by');
 
-// Enable response compression (bỏ qua SSE text/event-stream để truyền dữ liệu tức thì không bị đệm)
+// Enable response compression (bỏ qua SSE text/event-stream và HLS segment/manifest proxy để truyền tức thì, không đốt CPU nén binary video)
 app.use(compression({
   filter: (req, res) => {
+    const urlPath = req.path || req.originalUrl || '';
+    if (
+      urlPath.startsWith('/api/bilingual/hls-proxy') ||
+      urlPath.startsWith('/api/provider-resolver/hls-proxy')
+    ) {
+      return false;
+    }
     if (req.headers.accept && req.headers.accept.includes('text/event-stream')) {
       return false;
     }
@@ -104,7 +111,10 @@ app.use('/api/rooms', roomRoutes);
 app.use('/api/search-history', searchHistoryRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/friends', friendsRoutes);
+const adminApiKey = require('./middleware/adminApiKey');
 app.use('/api/vidsrc', require('./routes/vidsrc'));
+app.use('/api/provider-resolver', adminApiKey, require('./routes/providerResolver'));
+app.use('/api/bilingual', require('./routes/bilingual'));
 
 // Tạo HTTP server
 const server = http.createServer(app);

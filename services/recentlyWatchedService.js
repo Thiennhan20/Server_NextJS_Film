@@ -1,16 +1,27 @@
-// Simple in-memory cache with TTL (30s)
-const cacheStore = new Map(); // key: userId, value: { data, exp }
+// Simple in-memory cache with TTL (30s) scoped per userId and limit
+const cacheStore = new Map(); // key: userId, value: Map<limit, { data, exp }>
 const TTL_MS = 30 * 1000;
 
-function setCache(userId, data) {
-    cacheStore.set(String(userId), { data, exp: Date.now() + TTL_MS });
+function setCache(userId, limit, data) {
+    const uid = String(userId);
+    let byLimit = cacheStore.get(uid);
+    if (!byLimit) {
+        byLimit = new Map();
+        cacheStore.set(uid, byLimit);
+    }
+    byLimit.set(Number(limit) || 20, { data, exp: Date.now() + TTL_MS });
 }
 
-function getCache(userId) {
-    const entry = cacheStore.get(String(userId));
+function getCache(userId, limit) {
+    const uid = String(userId);
+    const byLimit = cacheStore.get(uid);
+    if (!byLimit) return null;
+    const limitKey = Number(limit) || 20;
+    const entry = byLimit.get(limitKey);
     if (!entry) return null;
     if (Date.now() > entry.exp) {
-        cacheStore.delete(String(userId));
+        byLimit.delete(limitKey);
+        if (byLimit.size === 0) cacheStore.delete(uid);
         return null;
     }
     return entry.data;
@@ -53,11 +64,52 @@ function validateUpsert(body) {
     return errors;
 }
 
+function sanitizeSubSnapshot(sub) {
+    if (!sub || typeof sub !== 'object') return null;
+    const url = typeof sub.url === 'string' ? sub.url.trim().slice(0, 2000) : '';
+    if (!url || !/^https?:\/\//i.test(url)) return null;
+    const sourceSig = typeof sub.sourceSig === 'string' ? sub.sourceSig.trim().slice(0, 128) : '';
+    return {
+        id: typeof sub.id === 'string' ? sub.id.trim().slice(0, 64) : '',
+        label: typeof sub.label === 'string' ? sub.label.trim().slice(0, 64) : '',
+        url,
+        referer: typeof sub.referer === 'string' ? sub.referer.trim().slice(0, 500) : '',
+        autoOffsetSec: typeof sub.autoOffsetSec === 'number' && Number.isFinite(sub.autoOffsetSec)
+            ? Math.round(sub.autoOffsetSec * 10) / 10
+            : 0,
+        ...(sourceSig ? { sourceSig } : {}),
+    };
+}
+
+function sanitizeBilingualMeta(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    const rawUrl = typeof meta.rawUrl === 'string' ? meta.rawUrl.trim().slice(0, 2000) : '';
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
+    const sourceSig = typeof meta.sourceSig === 'string' ? meta.sourceSig.trim().slice(0, 128) : '';
+    return {
+        rawUrl,
+        referer: typeof meta.referer === 'string' ? meta.referer.trim().slice(0, 500) : '',
+        needsProxy: Boolean(meta.needsProxy),
+        apid: typeof meta.apid === 'number' && Number.isFinite(meta.apid) && meta.apid > 0 ? Math.floor(meta.apid) : 0,
+        ...(sourceSig ? { sourceSig } : {}),
+        quality: typeof meta.quality === 'string' ? meta.quality.trim().slice(0, 32) : 'HD',
+        provider: typeof meta.provider === 'string' ? meta.provider.trim().slice(0, 64) : '',
+        originGroup: typeof meta.originGroup === 'string' ? meta.originGroup.trim().slice(0, 64) : '',
+        originalLanguage: typeof meta.originalLanguage === 'string' ? meta.originalLanguage.trim().slice(0, 16) : '',
+        expiresAt: typeof meta.expiresAt === 'number' && Number.isFinite(meta.expiresAt) && meta.expiresAt > 0
+            ? Math.floor(meta.expiresAt)
+            : 0,
+        viSub: sanitizeSubSnapshot(meta.viSub),
+        enSub: sanitizeSubSnapshot(meta.enSub),
+    };
+}
+
 module.exports = {
     setCache,
     getCache,
     invalidateCache,
     rateLimit,
     projectClean,
-    validateUpsert
+    validateUpsert,
+    sanitizeBilingualMeta
 };

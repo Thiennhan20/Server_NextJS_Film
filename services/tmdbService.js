@@ -12,10 +12,10 @@ const HOME_BUNDLE_TTL = 1800;
 // SSRF Protection: Whitelist of allowed TMDB endpoint patterns
 const ALLOWED_ENDPOINTS = [
     /^\/movie\/\d+$/,                          // /movie/{id}
-    /^\/movie\/\d+\/(credits|videos|images|similar|recommendations)$/,
+    /^\/movie\/\d+\/(credits|videos|images|similar|recommendations|external_ids)$/,
     /^\/movie\/(popular|upcoming|now_playing|top_rated)$/,
     /^\/tv\/\d+$/,                             // /tv/{id}
-    /^\/tv\/\d+\/(credits|videos|images|similar|recommendations)$/,
+    /^\/tv\/\d+\/(credits|videos|images|similar|recommendations|external_ids)$/,
     /^\/tv\/\d+\/season\/\d+$/,               // /tv/{id}/season/{num}
     /^\/tv\/(popular|airing_today|on_the_air|top_rated)$/,
     /^\/trending\/(movie|tv)\/(day|week)$/,    // /trending/{type}/{window}
@@ -32,7 +32,7 @@ function isEndpointAllowed(endpoint) {
 // Get TTL (seconds) based on endpoint type
 function getTTL(endpoint) {
     if (/^\/movie\/\d+$/.test(endpoint) || /^\/tv\/\d+$/.test(endpoint)) return 7200;       // 2h - movie/tv details
-    if (/\/(credits|videos|images)$/.test(endpoint)) return 7200;                             // 2h - credits/videos/images
+    if (/\/(credits|videos|images|external_ids)$/.test(endpoint)) return 7200;                             // 2h - credits/videos/images/external_ids
     if (/\/(similar|recommendations)$/.test(endpoint)) return 3600;                           // 1h - similar/recommendations
     if (/\/season\/\d+$/.test(endpoint)) return 3600;                                         // 1h - tv seasons
     if (/\/(popular|trending|now_playing|upcoming|top_rated|airing_today|on_the_air)/.test(endpoint)) return 1800; // 30min

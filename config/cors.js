@@ -10,6 +10,8 @@ const defaultOrigins = [
   'http://127.0.0.1:3001',
   'http://127.0.0.1:3002',
   'https://moviesaw.vercel.app',
+  'https://entn.win',
+  'https://www.entn.win',
   'https://enterntn.duckdns.org',
   'https://www.enterntn.duckdns.org',
   'https://p01--game-app--znbny2j8c2gp.code.run'
@@ -38,7 +40,8 @@ const corsOptions = {
   credentials: true,
   optionsSuccessStatus: 200,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Range'],
+  exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length']
 };
 
 module.exports = {

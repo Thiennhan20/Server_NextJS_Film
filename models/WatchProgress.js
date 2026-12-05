@@ -13,6 +13,14 @@ const watchProgressSchema = new mongoose.Schema({
   title: { type: String, default: '' },
   poster: { type: String, default: '' },
   watchUrl: { type: String, default: '' },
+  subMode: { type: String, default: null },
+  subStackOrder: { type: String, default: null },
+  subViOffset: Number,
+  subEnOffset: Number,
+  subOffset: { type: Number, default: 0 },
+  subViTrack: { type: Number, default: 0 },
+  subEnTrack: { type: Number, default: 0 },
+  bilingualMeta: { type: mongoose.Schema.Types.Mixed, default: null },
   lastWatched: { type: Date, default: Date.now },
 }, { timestamps: true });
 

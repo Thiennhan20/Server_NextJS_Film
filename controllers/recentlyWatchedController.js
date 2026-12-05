@@ -1,5 +1,5 @@
 const WatchProgress = require('../models/WatchProgress');
-const { setCache, getCache, invalidateCache, rateLimit, projectClean, validateUpsert } = require('../services/recentlyWatchedService');
+const { setCache, getCache, invalidateCache, rateLimit, projectClean, validateUpsert, sanitizeBilingualMeta } = require('../services/recentlyWatchedService');
 
 // Normalize server/audio to prevent duplicates from case/whitespace differences
 function normalizeField(val) {
@@ -32,21 +32,21 @@ const getList = async (req, res) => {
             return res.json({ item });
         }
 
-        const page = Math.max(parseInt(req.query.page || '1', 10), 1);
-        const limit = Math.max(parseInt(req.query.limit || '20', 10), 1);
+        const page = Math.max(parseInt(req.query.page || '1', 10) || 1, 1);
+        const limit = Math.max(parseInt(req.query.limit || '20', 10) || 20, 1);
         const skip = (page - 1) * limit;
 
         // Only use cache for page 1 (hot path from home page)
         if (page === 1) {
-            const cached = getCache(req.user);
+            const cached = getCache(req.user, limit);
             if (cached) {
-                const hasMore = cached.length === limit;
-                return res.json({ items: cached, hasMore });
+                return res.json(cached);
             }
         }
 
-        // Fetch limit + 1 to determine hasMore without extra count query
+        // Fetch limit + 1 to determine hasMore without extra count query (omit bilingualMeta snapshot on list views)
         const items = await projectClean(WatchProgress.find({ userId: req.user }))
+            .select('-bilingualMeta')
             .sort({ lastWatched: -1 })
             .skip(skip)
             .limit(limit + 1)
@@ -55,9 +55,9 @@ const getList = async (req, res) => {
         const hasMore = items.length > limit;
         const result = hasMore ? items.slice(0, limit) : items;
 
-        // Only cache page 1
+        // Only cache page 1 with the exact computed hasMore for this limit
         if (page === 1) {
-            setCache(req.user, result);
+            setCache(req.user, limit, { items: result, hasMore });
         }
 
         res.json({ items: result, hasMore });
@@ -86,7 +86,14 @@ const upsertProgress = async (req, res) => {
             duration,
             title = '',
             poster = '',
-            watchUrl = ''
+            watchUrl = '',
+            subMode = null,
+            subStackOrder = null,
+            subViOffset, subEnOffset,
+            subOffset = 0,
+            subViTrack = 0,
+            subEnTrack = 0,
+            bilingualMeta = null
         } = req.body || {};
 
         const errors = validateUpsert(req.body);
@@ -111,6 +118,28 @@ const upsertProgress = async (req, res) => {
                 lastWatched: new Date(),
             },
         };
+
+        const VALID_SUB_MODES = new Set(['both', 'vi', 'en', 'off']);
+        const VALID_STACK_ORDERS = new Set(['en-top', 'vi-top']);
+        const clampRange = (val, min, max) => Math.max(min, Math.min(max, val));
+
+        if (typeof subMode === 'string' && VALID_SUB_MODES.has(subMode)) {
+            update.$set.subMode = subMode;
+        }
+        if (typeof subStackOrder === 'string' && VALID_STACK_ORDERS.has(subStackOrder)) {
+            update.$set.subStackOrder = subStackOrder;
+        }
+        if (Number.isFinite(subViOffset)) update.$set.subViOffset = clampRange(subViOffset, -300, 300);
+        if (Number.isFinite(subEnOffset)) update.$set.subEnOffset = clampRange(subEnOffset, -300, 300);
+        if (typeof subOffset === 'number' && Number.isFinite(subOffset)) update.$set.subOffset = clampRange(subOffset, -300, 300);
+        if (typeof subViTrack === 'number' && Number.isFinite(subViTrack)) update.$set.subViTrack = clampRange(Math.trunc(subViTrack), 0, 50);
+        if (typeof subEnTrack === 'number' && Number.isFinite(subEnTrack)) update.$set.subEnTrack = clampRange(Math.trunc(subEnTrack), 0, 50);
+        if (normAudio === 'bilingual' && bilingualMeta) {
+            const cleanBilingualMeta = sanitizeBilingualMeta(bilingualMeta);
+            if (cleanBilingualMeta) {
+                update.$set.bilingualMeta = cleanBilingualMeta;
+            }
+        }
 
         const opts = { upsert: true, new: true, setDefaultsOnInsert: true };
         const doc = await projectClean(WatchProgress.findOneAndUpdate(filter, update, opts)).lean();
