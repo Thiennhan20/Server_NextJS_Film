@@ -8,6 +8,7 @@ const nguoncService = require('./nguoncService');
 const {
   assertPublicHttpUrl,
   requestPublicUrl,
+  getBilingualHlsProxyOrigin,
   registerMediaHost,
   isMediaHostAllowed,
   signProxyParams,
@@ -424,6 +425,10 @@ function buildProxyUrl(serverOrigin, targetUrl, referer = '', opts = {}) {
   }
   params.set('exp', String(exp));
   params.set('sig', sig);
+  const cfOrigin = opts?.useServerOrigin ? '' : getBilingualHlsProxyOrigin();
+  if (cfOrigin && apid <= 0 && !isSubdlZipUrl(cleanUrl)) {
+    return `${cfOrigin}/hls-proxy?${params.toString()}`;
+  }
   return `${serverOrigin}/api/bilingual/hls-proxy?${params.toString()}`;
 }
 

@@ -1,5 +1,14 @@
 const mongoose = require('mongoose');
 const axios = require('axios');
+const { assertPublicHttpUrl, requestPublicUrl } = require('../utils/publicUrlGuard');
+
+const escapeHtmlAttr = (str) => String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+const safeJsLiteral = (str) => JSON.stringify(String(str || '')).replace(/</g, '\\u003c');
 
 // In-memory cache for OpenSubtitles search results to prevent Render IP rate limits
 const subSearchCache = new Map();
@@ -121,19 +130,14 @@ const DYNAMIC_ALLOWED_HOSTS = new Set([
     'onomatopoeiaoverture.website'
 ]);
 
-const registerAllowedHost = (urlStr) => {
-    if (!urlStr || typeof urlStr !== 'string') return;
-    try {
-        const u = new URL(urlStr);
-        const h = u.hostname.toLowerCase();
-        if (h && !DYNAMIC_ALLOWED_HOSTS.has(h)) {
-            DYNAMIC_ALLOWED_HOSTS.add(h);
-        }
-    } catch(e) {}
-};
+const VIDSRC_WHITELIST_PATTERN = /(?:^|\.)(?:vidsrc2\.ru|vidsrcme\.su|vidsrc\.[a-z0-9-]+|vidsrc-embed\.(?:su|ru)|cloudorchestranova\.com|stellarconductornexus\.com|vidsrcme\.ru|vidapi\.cloud|comityofcognomen\.site|epexegesisengine\.site|propinquitypostulate\.website|ataraxiaoftheapex\.space|zenithofzircon\.space|onomatopoeiaoverture\.website|zealotsofzenith\.site|tmdb\.org|themoviedb\.org|opensubtitles\.org|opensubtitles\.com|subscene\.com|osdb\.link|subdl\.com|statically\.io|cloudfront\.net|fastly\.net|jwplayer\.com|jwpcdn\.com|cloudflare\.com|challenges\.cloudflare\.com|jsdelivr\.net|gstatic\.com)$/i;
+const MAX_SUB_CACHE_ENTRIES = 200;
 
-const VIDSRC_WHITELIST_PATTERN = /(?:localhost|127\.0\.0\.1|vidsrc2\.ru|vidsrcme\.su|vidsrc\.[a-z0-9-]+|cloudorchestranova\.com|stellarconductornexus\.com|vidsrcme\.ru|vidapi\.cloud|comityofcognomen\.site|epexegesisengine\.site|propinquitypostulate\.website|ataraxiaoftheapex\.space|zenithofzircon\.space|onomatopoeiaoverture\.website|zealotsofzenith\.site|vercel\.app|onrender\.com|\.(?:site|website|space|su|ru|sh)|tmdb\.org|themoviedb\.org|opensubtitles\.org|opensubtitles\.com|subscene\.com|osdb\.link|subdl\.com|statically\.io|cloudfront\.net|fastly\.net|jwplayer\.com|jwpcdn\.com|cloudflare\.com|challenges\.cloudflare\.com|jsdelivr\.net|gstatic\.com)/i;
-const STREAM_TLD_REGEX = /\.(?:site|website|space|su|ru|sh)$/i;
+const isAllowedVidsrcHost = (hostname) => {
+    const lower = String(hostname || '').toLowerCase().trim();
+    if (!lower) return false;
+    return DYNAMIC_ALLOWED_HOSTS.has(lower) || VIDSRC_WHITELIST_PATTERN.test(lower);
+};
 
 // Helper to build axios headers
 const buildEmbedHeaders = (referer, origin) => ({
@@ -162,7 +166,6 @@ const embedProxy = async (req, res) => {
 
     try {
         let targetEmbedUrl = embedUrl;
-        registerAllowedHost(targetEmbedUrl);
         // Protect old cached URLs: automatically map dead/expired domains to verified live domain if available
         if (cachedLiveDomain && (targetEmbedUrl.includes('/embed/movie') || targetEmbedUrl.includes('/embed/tv'))) {
             targetEmbedUrl = targetEmbedUrl.replace(/https?:\/\/(?:vidsrcme\.su|vidsrc\.gd|vidsrc\.me|vidsrc\.bz|vidsrc-embed\.(?:su|ru))/i, cachedLiveDomain);
@@ -175,18 +178,29 @@ const embedProxy = async (req, res) => {
             });
         }
 
-        let parsed = new URL(targetEmbedUrl);
-        registerAllowedHost(parsed.origin);
+        const preParsed = new URL(targetEmbedUrl);
+        if (!isAllowedVidsrcHost(preParsed.hostname)) {
+            return res.status(403).send('Forbidden embed host');
+        }
+        let parsed = await assertPublicHttpUrl(targetEmbedUrl);
 
         const customRef = req.query.ref;
-        if (customRef) registerAllowedHost(customRef);
+        let safeCustomRef = '';
+        if (customRef) {
+            try {
+                const parsedRef = await assertPublicHttpUrl(String(customRef));
+                safeCustomRef = parsedRef.href;
+            } catch {
+                safeCustomRef = '';
+            }
+        }
 
-        let refererHeader = customRef ? (customRef.endsWith('/') ? customRef : customRef + '/') : `${parsed.origin}/`;
+        let refererHeader = safeCustomRef ? (safeCustomRef.endsWith('/') ? safeCustomRef : safeCustomRef + '/') : `${parsed.origin}/`;
         if (targetEmbedUrl.includes('/embed/player')) {
-            refererHeader = customRef ? (customRef.endsWith('/') ? customRef : customRef + '/') : `${parsed.origin}/`;
+            refererHeader = safeCustomRef ? (safeCustomRef.endsWith('/') ? safeCustomRef : safeCustomRef + '/') : `${parsed.origin}/`;
         } else if (targetEmbedUrl.includes('cloudorchestranova.com') || targetEmbedUrl.includes('stellarconductornexus.com')) {
-            if (customRef && !customRef.includes('vidsrcme.su') && !customRef.includes('vidsrc.gd')) {
-                refererHeader = customRef.endsWith('/') ? customRef : customRef + '/';
+            if (safeCustomRef && !safeCustomRef.includes('vidsrcme.su') && !safeCustomRef.includes('vidsrc.gd')) {
+                refererHeader = safeCustomRef.endsWith('/') ? safeCustomRef : safeCustomRef + '/';
             } else {
                 refererHeader = cachedLiveDomain ? (cachedLiveDomain.endsWith('/') ? cachedLiveDomain : cachedLiveDomain + '/') : `${parsed.origin}/`;
             }
@@ -194,9 +208,10 @@ const embedProxy = async (req, res) => {
 
         let embedRes;
         try {
-            embedRes = await axios.get(targetEmbedUrl, {
+            embedRes = await requestPublicUrl(parsed.href, {
                 headers: buildEmbedHeaders(refererHeader, parsed.origin),
                 timeout: 15000,
+                maxContentLength: 8 * 1024 * 1024,
                 responseType: 'text'
             });
         } catch (initialErr) {
@@ -222,9 +237,11 @@ const embedProxy = async (req, res) => {
                     if (targetEmbedUrl.startsWith(fbDomain)) continue;
                     try {
                         const fallbackUrl = targetEmbedUrl.replace(/^https?:\/\/[^/]+/i, fbDomain);
-                        embedRes = await axios.get(fallbackUrl, {
+                        await assertPublicHttpUrl(fallbackUrl);
+                        embedRes = await requestPublicUrl(fallbackUrl, {
                             headers: buildEmbedHeaders(fbDomain + '/', fbDomain),
                             timeout: 8000,
+                            maxContentLength: 8 * 1024 * 1024,
                             responseType: 'text'
                         });
                         if (embedRes && embedRes.status === 200) {
@@ -289,7 +306,7 @@ const embedProxy = async (req, res) => {
         const dynamicHostsJson = JSON.stringify(Array.from(DYNAMIC_ALLOWED_HOSTS));
 
         const monitorScript = `
-        <base href="${embedOrigin}/">
+        <base href="${escapeHtmlAttr(embedOrigin)}/">
         <style>
           #tsGate, .jw-gate { display: none !important; opacity: 0 !important; pointer-events: none !important; }
         </style>
@@ -316,8 +333,8 @@ const embedProxy = async (req, res) => {
             } catch(e) {}
           }, 30);
 
-          const originUrl = "${embedOrigin}";
-          const localServerOrigin = "${serverOrigin}";
+          const originUrl = ${safeJsLiteral(embedOrigin)};
+          const localServerOrigin = ${safeJsLiteral(serverOrigin)};
           const dynamicHosts = ${dynamicHostsJson};
           const VIDSRC_WHITELIST_PATTERN = /(?:localhost|127\\.0\\.0\\.1|vidsrcme\\.su|vidsrc\\.[a-z0-9-]+|cloudorchestranova\\.com|stellarconductornexus\\.com|vidsrcme\\.ru|vidapi\\.cloud|comityofcognomen\\.site|epexegesisengine\\.site|propinquitypostulate\\.website|ataraxiaoftheapex\\.space|zenithofzircon\\.space|onomatopoeiaoverture\\.website|zealotsofzenith\\.site|vercel\\.app|onrender\\.com|\\.(?:site|website|space|su|ru|sh)|tmdb\\.org|themoviedb\\.org|opensubtitles\\.org|opensubtitles\\.com|subscene\\.com|osdb\\.link|subdl\\.com|statically\\.io|cloudfront\\.net|fastly\\.net|jwplayer\\.com|jwpcdn\\.com|cloudflare\\.com|challenges\\.cloudflare\\.com|jsdelivr\\.net|gstatic\\.com)/i;
           const STREAM_TLD_REGEX = /\\.(?:site|website|space|su|ru|sh)$/i;
@@ -844,63 +861,25 @@ const proxyStream = async (req, res) => {
     }
 
     try {
-        const parsed = new URL(targetUrl);
-        const lowerUrl = targetUrl.toLowerCase();
-        const lowerHost = parsed.hostname.toLowerCase();
+        const preParsed = new URL(targetUrl);
+        const lowerHost = preParsed.hostname.toLowerCase();
 
-        const isStreamResource = lowerUrl.includes('/pl/') || 
-                                 lowerUrl.includes('/content/') || 
-                                 lowerUrl.includes('page-') || 
-                                 lowerUrl.includes('.m3u8') || 
-                                 lowerUrl.includes('.ts') || 
-                                 lowerUrl.includes('.vtt') || 
-                                 lowerUrl.includes('.srt') || 
-                                 lowerUrl.includes('.ass') || 
-                                 lowerUrl.includes('.ssa') || 
-                                 lowerUrl.includes('.gz') || 
-                                 lowerUrl.includes('/subtitles/') || 
-                                 lowerUrl.includes('/sub/') || 
-                                 lowerUrl.includes('/subs/') || 
-                                 lowerUrl.includes('opensubtitles') || 
-                                 lowerUrl.includes('.key') || 
-                                 lowerUrl.includes('.wasm') || 
-                                 lowerUrl.includes('.woff') || 
-                                 lowerUrl.includes('.woff2') || 
-                                 lowerUrl.includes('.ttf') || 
-                                 lowerUrl.includes('vsdec.js') || 
-                                 lowerUrl.includes('player.js') || 
-                                 lowerUrl.includes('subtitles.js') || 
-                                 lowerUrl.includes('hls.min.js') || 
-                                 lowerUrl.includes('cast_sender.js') || 
-                                 lowerUrl.includes('wasm.php') || 
-                                 lowerUrl.includes('api.php') || 
-                                 lowerUrl.includes('cache.php') || 
-                                 lowerUrl.includes('cache-vtt.php') || 
-                                 lowerUrl.includes('vs_src.php') || 
-                                 lowerUrl.includes('generate.php') || 
-                                 lowerUrl.includes('rt_ping.php') || 
-                                 (STREAM_TLD_REGEX.test(lowerHost) && (lowerUrl.includes('/pl/') || lowerUrl.includes('.m3u8') || lowerUrl.includes('.ts') || lowerUrl.includes('.key')));
-
-        registerAllowedHost(targetUrl);
-        if (customRef) registerAllowedHost(customRef);
-
-        const isAllowedHost = DYNAMIC_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase()) || 
-                              STREAM_TLD_REGEX.test(lowerHost) || 
-                              VIDSRC_WHITELIST_PATTERN.test(parsed.hostname);
-
-        if (!isStreamResource && !isAllowedHost) {
+        if (!isAllowedVidsrcHost(lowerHost)) {
             res.setHeader('Content-Type', 'application/javascript');
             res.setHeader('Access-Control-Allow-Origin', '*');
             res.setHeader('Cache-Control', 'no-store');
-            return res.send('/* Blocked by Whitelist proxy */');
+            return res.status(403).send('/* Blocked by Whitelist proxy */');
         }
 
-        let refUrl = customRef ? (customRef.endsWith('/') ? customRef : customRef + '/') : `${parsed.origin}/`;
-        let originUrlStr = customRef ? (customRef.replace(/\/$/, '')) : parsed.origin;
+        const parsed = await assertPublicHttpUrl(targetUrl);
 
-        if (targetUrl.includes('cloudorchestranova.com') || targetUrl.includes('stellarconductornexus.com') || targetUrl.includes('vidsrcme.ru') || targetUrl.includes('vidapi.cloud') || isStreamResource) {
-            refUrl = customRef ? (customRef.endsWith('/') ? customRef : customRef + '/') : 'https://cloudorchestranova.com/';
-            originUrlStr = customRef ? (customRef.replace(/\/$/, '')) : 'https://cloudorchestranova.com';
+        const safeRef = customRef ? (await assertPublicHttpUrl(String(customRef))).href : '';
+        let refUrl = safeRef ? (safeRef.endsWith('/') ? safeRef : safeRef + '/') : `${parsed.origin}/`;
+        let originUrlStr = safeRef ? safeRef.replace(/\/$/, '') : parsed.origin;
+
+        if (targetUrl.includes('cloudorchestranova.com') || targetUrl.includes('stellarconductornexus.com') || targetUrl.includes('vidsrcme.ru') || targetUrl.includes('vidapi.cloud')) {
+            refUrl = safeRef ? (safeRef.endsWith('/') ? safeRef : safeRef + '/') : 'https://cloudorchestranova.com/';
+            originUrlStr = safeRef ? safeRef.replace(/\/$/, '') : 'https://cloudorchestranova.com';
         }
 
         const passHeaders = {
@@ -921,39 +900,19 @@ const proxyStream = async (req, res) => {
             passHeaders['X-User-Agent'] = req.headers['x-user-agent'] || 'trailers.to-UA';
         }
 
-        if (req.headers['content-type']) {
-            passHeaders['Content-Type'] = req.headers['content-type'];
-        }
-
         if (req.headers['range']) {
             passHeaders['Range'] = req.headers['range'];
         }
 
         const axiosConfig = {
-            method: req.method || 'GET',
-            url: targetUrl,
+            method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+            url: parsed.href,
             headers: passHeaders,
             responseType: 'arraybuffer',
+            maxContentLength: 8 * 1024 * 1024,
             timeout: 15000,
             validateStatus: () => true
         };
-
-        // Forward request body for POST/PUT requests (needed for cache.php & cache-vtt.php binary payloads)
-        if (req.method && req.method !== 'GET' && req.method !== 'HEAD') {
-            let bodyBuffer = null;
-            if (Buffer.isBuffer(req.body)) {
-                bodyBuffer = req.body;
-            } else if (typeof req.body === 'string') {
-                bodyBuffer = Buffer.from(req.body);
-            } else if (typeof req.body === 'object' && req.body !== null && Object.keys(req.body).length > 0) {
-                const querystring = require('querystring');
-                bodyBuffer = Buffer.from(querystring.stringify(req.body));
-            }
-
-            if (bodyBuffer && bodyBuffer.length > 0) {
-                axiosConfig.data = bodyBuffer;
-            }
-        }
 
         let proxyRes = null;
 
@@ -961,9 +920,6 @@ const proxyStream = async (req, res) => {
             const osUAs = [
                 'TemporaryUserAgent',
                 'VLSub 0.10.2',
-                'OpenSubtitlesPlayer v4.7',
-                'trailers.to-UA',
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
             ];
 
             for (const ua of osUAs) {
@@ -974,15 +930,20 @@ const proxyStream = async (req, res) => {
                     'Accept-Language': 'en-US,en;q=0.9,vi;q=0.8'
                 };
                 const cfg = {
-                    method: req.method || 'GET',
-                    url: targetUrl,
+                    method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+                    url: parsed.href,
                     headers: cleanHeaders,
                     responseType: 'arraybuffer',
+                    maxContentLength: 8 * 1024 * 1024,
                     timeout: 10000,
                     validateStatus: () => true
                 };
                 try {
-                    const r = await axios(cfg);
+                    const r = await requestPublicUrl(parsed.href, cfg);
+                    if (r.status === 429 || r.status === 403) {
+                        proxyRes = r;
+                        break;
+                    }
                     if (r.status === 200 && r.data && r.data.length > 2) {
                         const txt = Buffer.from(r.data).toString('utf-8');
                         if (!txt.includes('Just a moment') && !txt.includes('403 Forbidden')) {
@@ -995,7 +956,7 @@ const proxyStream = async (req, res) => {
         }
 
         if (!proxyRes) {
-            proxyRes = await axios(axiosConfig);
+            proxyRes = await requestPublicUrl(parsed.href, axiosConfig);
         }
 
         let contentType = proxyRes.headers['content-type'] || 'application/octet-stream';
@@ -1097,6 +1058,10 @@ const proxyStream = async (req, res) => {
             try {
                 const parsedArr = JSON.parse(textContent);
                 if (Array.isArray(parsedArr) && parsedArr.length > 0) {
+                    if (subSearchCache.size >= MAX_SUB_CACHE_ENTRIES) {
+                        const oldestKey = subSearchCache.keys().next().value;
+                        if (oldestKey) subSearchCache.delete(oldestKey);
+                    }
                     subSearchCache.set(targetUrl, {
                         data: dataBuf,
                         contentType: contentType,
@@ -1108,15 +1073,17 @@ const proxyStream = async (req, res) => {
 
         res.status(proxyRes.status).send(dataBuf);
     } catch (err) {
-        const statusCode = err.response ? err.response.status : 500;
-        console.error(`[vidsrc-proxy] ❌ Error (${statusCode}) for ${targetUrl}:`, err.message);
+        const msg = String(err?.message || '');
+        const isForbidden = msg.includes('Unsupported upstream') || msg.includes('public addresses') || msg.includes('Cross-origin');
+        const statusCode = isForbidden ? 403 : (err.response ? err.response.status : (Number(err?.status) || 500));
+        console.error(`[vidsrc-proxy] ❌ Error (${statusCode}) for ${targetUrl}:`, msg);
         if (err.response) {
             console.error(`[vidsrc-proxy] Status Details: ${err.response.status} ${err.response.statusText}`);
         }
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', '*');
-        res.status(statusCode).send('VidSrc stream proxy error: ' + err.message);
+        res.status(statusCode).send(isForbidden ? 'Forbidden stream url' : ('VidSrc stream proxy error: ' + msg));
     }
 };
 

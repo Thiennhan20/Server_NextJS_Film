@@ -1,5 +1,33 @@
 const axios = require('axios');
 const nguoncService = require('../services/nguoncService');
+const { assertPublicHttpUrl, requestPublicUrl } = require('../utils/publicUrlGuard');
+
+const NGUONC_ALLOWED_HOST_RX = /(?:^|\.)(?:nguonc\.com|streamc\.xyz|streamc\.[a-z0-9-]+|phimapi\.com|phimimg\.com|amass[a-z0-9.-]*)$/i;
+
+function isAllowedNguoncHost(hostname) {
+    const clean = String(hostname || '').toLowerCase().trim();
+    if (!clean) return false;
+    const extra = String(process.env.NGUONC_ALLOWED_HOSTS || '')
+        .toLowerCase()
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    if (extra.some((h) => clean === h || clean.endsWith('.' + h))) return true;
+    return NGUONC_ALLOWED_HOST_RX.test(clean);
+}
+
+function escapeHtmlAttr(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+function safeJsLiteral(str) {
+    return JSON.stringify(String(str || '')).replace(/</g, '\\u003c');
+}
 
 function makeProxyEmbedUrl(url, req) {
     if (!url || typeof url !== 'string') return url;
@@ -105,8 +133,12 @@ const embedProxy = async (req, res) => {
     }
 
     try {
-        const parsed = new URL(embedUrl);
-        const embedRes = await axios.get(embedUrl, {
+        const preParsed = new URL(embedUrl);
+        if (!isAllowedNguoncHost(preParsed.hostname)) {
+            return res.status(403).send('Forbidden embed host');
+        }
+        const parsed = await assertPublicHttpUrl(embedUrl);
+        const embedRes = await requestPublicUrl(parsed.href, {
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
@@ -118,6 +150,7 @@ const embedProxy = async (req, res) => {
                 'Sec-Ch-Ua-Platform': '"Windows"',
             },
             timeout: 10000,
+            maxContentLength: 8 * 1024 * 1024,
             responseType: 'text'
         });
 
@@ -148,11 +181,11 @@ const embedProxy = async (req, res) => {
         const serverOrigin = `${protocol}://${host}`;
 
         const embedScript = `
-        <base href="${embedOrigin}/">
+        <base href="${escapeHtmlAttr(embedOrigin)}/">
         <script>
         (function() {
-          const originUrl = "${embedOrigin}";
-          const localServerOrigin = "${serverOrigin}";
+          const originUrl = ${safeJsLiteral(embedOrigin)};
+          const localServerOrigin = ${safeJsLiteral(serverOrigin)};
 
           window.devtoolsDetector = {
             launch: function() {},
@@ -251,6 +284,18 @@ const embedProxy = async (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
         res.send(html);
     } catch (err) {
+        if (err?.message === 'Forbidden embed host' || err?.message?.includes('Unsupported upstream') || err?.message?.includes('public addresses')) {
+            return res.status(403).send('Forbidden embed url');
+        }
+        let safeFallbackSrc = 'about:blank';
+        try {
+            const p = new URL(embedUrl);
+            if ((p.protocol === 'http:' || p.protocol === 'https:') && isAllowedNguoncHost(p.hostname)) {
+                safeFallbackSrc = p.href;
+            }
+        } catch {
+            safeFallbackSrc = 'about:blank';
+        }
         console.warn('[Embed Proxy Fallback to direct iframe]:', err.message);
         res.removeHeader('X-Frame-Options');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -270,7 +315,7 @@ const embedProxy = async (req, res) => {
         </head>
         <body>
             <iframe
-                src="${embedUrl}"
+                src="${escapeHtmlAttr(safeFallbackSrc)}"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                 allowfullscreen
                 webkitallowfullscreen
@@ -291,11 +336,16 @@ const proxyStream = async (req, res) => {
     }
 
     try {
-        const parsed = new URL(targetUrl);
-        let refUrl = customRef ? (customRef.endsWith('/') ? customRef : customRef + '/') : `${parsed.origin}/`;
-        let originUrlStr = customRef || parsed.origin;
+        const preParsed = new URL(targetUrl);
+        if (!isAllowedNguoncHost(preParsed.hostname)) {
+            return res.status(403).send('Forbidden stream host');
+        }
+        const parsed = await assertPublicHttpUrl(targetUrl);
+        const safeRef = customRef ? (await assertPublicHttpUrl(String(customRef))).href : '';
+        let refUrl = safeRef ? (safeRef.endsWith('/') ? safeRef : safeRef + '/') : `${parsed.origin}/`;
+        let originUrlStr = safeRef || parsed.origin;
 
-        if (!customRef && !targetUrl.includes('streamc')) {
+        if (!safeRef && !targetUrl.includes('streamc')) {
             refUrl = 'https://phim.nguonc.com/';
             originUrlStr = 'https://phim.nguonc.com';
         }
@@ -318,9 +368,10 @@ const proxyStream = async (req, res) => {
             'Sec-Ch-Ua-Platform': '"Windows"',
         };
 
-        const proxyRes = await axios.get(targetUrl, {
+        const proxyRes = await requestPublicUrl(parsed.href, {
             headers,
             responseType: 'arraybuffer',
+            maxContentLength: 8 * 1024 * 1024,
             timeout: 15000
         });
 
@@ -340,28 +391,25 @@ const proxyStream = async (req, res) => {
                 if (!trimmed || trimmed.startsWith('#')) {
                     if (trimmed.includes('URI="')) {
                         return trimmed.replace(/URI="([^"]+)"/g, (match, keyUrl) => {
-                            let absKeyUrl = keyUrl;
-                            if (keyUrl.startsWith('//')) absKeyUrl = 'https:' + keyUrl;
-                            else if (keyUrl.startsWith('/')) absKeyUrl = parsed.origin + keyUrl;
-                            else if (!keyUrl.startsWith('http')) absKeyUrl = parsed.origin + '/' + keyUrl;
-                            const proxiedKey = `${serverOrigin}/api/server3/proxy?url=${encodeURIComponent(absKeyUrl)}&ref=${encodeURIComponent(refUrl)}`;
-                            return `URI="${proxiedKey}"`;
+                            if (!keyUrl || /^(data|skd|blob):/i.test(keyUrl)) return match;
+                            try {
+                                const absKeyUrl = new URL(keyUrl, parsed.href).href;
+                                const proxiedKey = `${serverOrigin}/api/server3/proxy?url=${encodeURIComponent(absKeyUrl)}&ref=${encodeURIComponent(refUrl)}`;
+                                return `URI="${proxiedKey}"`;
+                            } catch {
+                                return match;
+                            }
                         });
                     }
                     return line;
                 }
 
-                let absSegmentUrl = trimmed;
-                if (trimmed.startsWith('//')) {
-                    absSegmentUrl = 'https:' + trimmed;
-                } else if (trimmed.startsWith('/')) {
-                    absSegmentUrl = parsed.origin + trimmed;
-                } else if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
-                    const baseUrl = targetUrl.substring(0, targetUrl.lastIndexOf('/') + 1);
-                    absSegmentUrl = baseUrl + trimmed;
+                try {
+                    const absSegmentUrl = new URL(trimmed, parsed.href).href;
+                    return `${serverOrigin}/api/server3/proxy?url=${encodeURIComponent(absSegmentUrl)}&ref=${encodeURIComponent(refUrl)}`;
+                } catch {
+                    return line;
                 }
-
-                return `${serverOrigin}/api/server3/proxy?url=${encodeURIComponent(absSegmentUrl)}&ref=${encodeURIComponent(refUrl)}`;
             });
 
             dataBuf = Buffer.from(rewrittenLines.join('\n'), 'utf-8');
@@ -373,8 +421,11 @@ const proxyStream = async (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
         res.send(dataBuf);
     } catch (err) {
-        console.error('[Stream Proxy Error]:', err.message);
-        res.status(err.response?.status || 500).send('Stream proxy error: ' + err.message);
+        const msg = String(err?.message || '');
+        const isForbidden = msg.includes('Unsupported upstream') || msg.includes('public addresses') || msg.includes('Cross-origin');
+        const statusCode = isForbidden ? 403 : (err.response?.status || Number(err?.status) || 500);
+        console.error('[Stream Proxy Error]:', msg);
+        res.status(statusCode).send(isForbidden ? 'Forbidden stream url' : ('Stream proxy error: ' + msg));
     }
 };
 
@@ -387,15 +438,20 @@ const streamUrl = async (req, res) => {
     }
 
     try {
-        const parsed = new URL(embedUrl);
+        const preParsed = new URL(embedUrl);
+        if (!isAllowedNguoncHost(preParsed.hostname)) {
+            return res.status(403).json({ error: 'Forbidden stream host' });
+        }
+        const parsed = await assertPublicHttpUrl(embedUrl);
         
         // 1. Fetch embed page to extract data-obf
-        const embedRes = await axios.get(embedUrl, {
+        const embedRes = await requestPublicUrl(parsed.href, {
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
                 'Referer': 'https://phim.nguonc.com/',
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             },
+            maxContentLength: 8 * 1024 * 1024,
             timeout: 10000
         });
 

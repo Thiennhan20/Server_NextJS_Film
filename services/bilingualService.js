@@ -1,5 +1,5 @@
 const redis = require('../config/redis');
-const { requestPublicUrl, registerMediaHost, signSavedSource, verifySavedSource } = require('../utils/publicUrlGuard');
+const { requestPublicUrl, getBilingualHlsProxyOrigin, registerMediaHost, signSavedSource, verifySavedSource } = require('../utils/publicUrlGuard');
 const { isSubdlZipUrl, fetchSubdlZipText, sanitizeSubtitleText, decodeSubtitleBufferToUtf8, isSubdlDlBlocked } = require('../utils/subZipExtractor');
 const {
   resolveTmdbContext,
@@ -1715,8 +1715,15 @@ function rebaseProxyUrl(urlStr, targetOrigin) {
   if (!s) return '';
   try {
     const parsed = new URL(s);
-    if (/^\/api\/(?:provider-resolver|bilingual)\/hls-proxy$/i.test(parsed.pathname)) {
-      return `${targetOrigin}${parsed.pathname}${parsed.search}`;
+    if (/^(?:\/api\/(?:provider-resolver|bilingual))?\/hls-proxy$/i.test(parsed.pathname)) {
+      const rawInner = parsed.searchParams.get('url') || '';
+      const apid = Number(parsed.searchParams.get('apid') || 0) || 0;
+      const cfOrigin = getBilingualHlsProxyOrigin();
+      if (cfOrigin && apid <= 0 && !isSubdlZipUrl(rawInner)) {
+        return `${cfOrigin}/hls-proxy${parsed.search}`;
+      }
+      const targetPath = parsed.pathname === '/hls-proxy' ? '/api/bilingual/hls-proxy' : parsed.pathname;
+      return `${targetOrigin}${targetPath}${parsed.search}`;
     }
   } catch {
     // keep unchanged

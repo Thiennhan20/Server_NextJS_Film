@@ -84,6 +84,20 @@ function normalizeHost(rawHost) {
   return String(rawHost || '').replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase().trim();
 }
 
+function getBilingualHlsProxyOrigin() {
+  const raw = String(process.env.BILINGUAL_HLS_PROXY_ORIGIN || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {
+    // ignore invalid BILINGUAL_HLS_PROXY_ORIGIN
+  }
+  return '';
+}
+
 function getConfiguredMediaHosts() {
   return (process.env.BILINGUAL_MEDIA_HOSTS || '')
     .toLowerCase()
@@ -293,6 +307,7 @@ module.exports = {
   assertPublicHttpUrl,
   isPrivateOrReservedIp,
   requestPublicUrl,
+  getBilingualHlsProxyOrigin,
   registerMediaHost,
   isMediaHostAllowed,
   signProxyParams,

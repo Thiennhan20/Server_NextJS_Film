@@ -1,15 +1,10 @@
 const tmdbService = require('../services/tmdbService');
 
 const applyCacheHeaders = (res, result) => {
-    if (result.fromCache) {
-        res.set({ 'Content-Type': 'application/json', 'X-Cache': 'HIT' });
-        return;
-    }
-
     res.set({
         'Cache-Control': 'public, max-age=1800, stale-while-revalidate=86400',
         'Content-Type': 'application/json',
-        'X-Cache': 'MISS'
+        'X-Cache': result.fromCache ? 'HIT' : 'MISS'
     });
 };
 

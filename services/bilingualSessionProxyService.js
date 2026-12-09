@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const {
   assertPublicHttpUrl,
   requestPublicUrl,
+  getBilingualHlsProxyOrigin,
   registerMediaHost,
   signProxyParams,
   signSessionId,
@@ -156,6 +157,14 @@ function parseAndRewriteMediaPlaylist(textContent, baseUrl, session, variantIdx)
   const segments = [];
   const keys = [];
   const maps = [];
+  const cfOrigin = Number(session.apid || 0) === 0 ? getBilingualHlsProxyOrigin() : '';
+
+  const buildTargetAssetUrl = (absUrl, kind, idx) => {
+    if (cfOrigin) {
+      return bilingualProviderService.buildProxyUrl(session.serverOrigin, absUrl, session.referer);
+    }
+    return buildAssetUrl(session.serverOrigin, session.sessionId, session.sessionSig, variantIdx, kind, idx);
+  };
 
   const rewrittenLines = lines.map((line) => {
     const trimmed = line.trim();
@@ -170,7 +179,7 @@ function parseAndRewriteMediaPlaylist(textContent, baseUrl, session, variantIdx)
             registerMediaHost(absUrl);
             const kIdx = keys.length;
             keys.push(absUrl);
-            return `URI="${buildAssetUrl(session.serverOrigin, session.sessionId, session.sessionSig, variantIdx, 'key', kIdx)}"`;
+            return `URI="${buildTargetAssetUrl(absUrl, 'key', kIdx)}"`;
           } catch {
             return match;
           }
@@ -184,7 +193,7 @@ function parseAndRewriteMediaPlaylist(textContent, baseUrl, session, variantIdx)
             registerMediaHost(absUrl);
             const mIdx = maps.length;
             maps.push(absUrl);
-            return `URI="${buildAssetUrl(session.serverOrigin, session.sessionId, session.sessionSig, variantIdx, 'map', mIdx)}"`;
+            return `URI="${buildTargetAssetUrl(absUrl, 'map', mIdx)}"`;
           } catch {
             return match;
           }
@@ -198,7 +207,7 @@ function parseAndRewriteMediaPlaylist(textContent, baseUrl, session, variantIdx)
       registerMediaHost(absUrl);
       const sIdx = segments.length;
       segments.push(absUrl);
-      return buildAssetUrl(session.serverOrigin, session.sessionId, session.sessionSig, variantIdx, 'seg', sIdx);
+      return buildTargetAssetUrl(absUrl, 'seg', sIdx);
     } catch {
       return line;
     }
@@ -514,8 +523,17 @@ async function getMasterOrRootPlaylist(sessionId, sig, { signal } = {}) {
 
   if (fetchRes.body.includes('#EXT-X-STREAM-INF')) {
     const parsed = parseAndRewriteMasterPlaylist(fetchRes.body, fetchRes.finalUrl, session);
+    const prevByUrl = new Map(
+      (session.variants || []).map((v) => [v.url, v])
+    );
     session.isMaster = true;
-    session.variants = parsed.variants;
+    session.variants = parsed.variants.map((v) => {
+      const prev = prevByUrl.get(v.url);
+      if (prev && (prev.segments?.length || prev.keys?.length || prev.maps?.length)) {
+        return prev;
+      }
+      return v;
+    });
     session.updatedAt = Date.now();
     return {
       status: 200,
