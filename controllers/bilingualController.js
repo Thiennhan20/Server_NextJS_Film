@@ -60,6 +60,7 @@ const quickCheckBilingual = async (req, res) => {
   const episode = Math.max(1, Number(body.episode) || 1);
   const savedMeta = body.savedMeta && typeof body.savedMeta === 'object' ? body.savedMeta : null;
   const forceRefresh = body.forceRefresh === true || body.forceRefresh === '1' || body.forceRefresh === 'true';
+  const savedTime = Math.max(0, Number(body.savedTime) || 0);
 
   if (!/^\d+$/.test(tmdbId)) {
     return res.status(400).json({ ok: false, error: 'INVALID_TMDB_ID' });
@@ -76,6 +77,7 @@ const quickCheckBilingual = async (req, res) => {
       savedMeta,
       serverOrigin,
       forceRefresh,
+      savedTime,
     });
     return res.json(result);
   } catch (error) {

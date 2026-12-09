@@ -19,14 +19,13 @@ const searchHistorySchema = new mongoose.Schema({
 });
 
 // Pre-save: enforce soft limit of 500 entries
-searchHistorySchema.pre('save', function (next) {
+searchHistorySchema.pre('save', function () {
   if (this.history && this.history.length > 500) {
     // Sort by searched_at DESC, keep newest 500
     this.history.sort((a, b) => new Date(b.searched_at) - new Date(a.searched_at));
     this.history = this.history.slice(0, 500);
   }
   this.updated_at = new Date();
-  next();
 });
 
 const SearchHistory = mongoose.model('SearchHistory', searchHistorySchema);

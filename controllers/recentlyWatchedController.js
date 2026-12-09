@@ -141,7 +141,7 @@ const upsertProgress = async (req, res) => {
             }
         }
 
-        const opts = { upsert: true, new: true, setDefaultsOnInsert: true };
+        const opts = { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true };
         const doc = await projectClean(WatchProgress.findOneAndUpdate(filter, update, opts)).lean();
         invalidateCache(req.user);
         res.json({ item: doc });

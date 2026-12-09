@@ -65,7 +65,7 @@ const markAsRead = async (req, res) => {
     const notification = await Notification.findOneAndUpdate(
       { _id: req.params.id, recipient: req.user },
       { $set: { read: true, readAt: new Date() } },
-      { new: true }
+      { returnDocument: 'after' }
     )
       .populate('actor', 'name username avatar')
       .lean();

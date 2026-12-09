@@ -118,7 +118,7 @@ async function recordCreatedStream({
         createdCount: 1,
       },
     },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
+    { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
   ).lean();
 
   await trimHistory(hostId);
@@ -167,7 +167,7 @@ async function updateStreamHistoryMetadata({
   const doc = await StreamHistory.findOneAndUpdate(
     { userId, streamKey },
     { $set: updates },
-    { new: true }
+    { returnDocument: 'after' }
   ).lean();
 
   return doc ? toClientItem(doc) : null;

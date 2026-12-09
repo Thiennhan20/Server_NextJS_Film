@@ -525,6 +525,19 @@ async function joinRoom(roomId, userId) {
  */
 async function leaveRoom(roomId, userId) {
   await redis.srem(`room:${roomId}:users`, userId);
+  const roomData = await redis.hgetall(`room:${roomId}`);
+  if (
+    roomData &&
+    Object.keys(roomData).length > 0 &&
+    roomData.host_id &&
+    String(roomData.host_id) === String(userId) &&
+    (roomData.status || 'WAITING') === 'PLAYING'
+  ) {
+    await redis.hmset(`room:${roomId}`, {
+      status: 'PAUSED',
+      has_played: 'true',
+    });
+  }
   return await normalizeEmptyRoomStatus(roomId);
 }
 

@@ -591,7 +591,7 @@ const googleLogin = async (req, res) => {
                 isEmailVerified: !!email_verified,
                 emailVerificationToken: ''
             },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
+            { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
         );
 
         return createSessionAndSendResponse(user, res, 201, req);
@@ -1415,7 +1415,7 @@ const googleMobileCallback = async (req, res) => {
                     isEmailVerified: !!email_verified,
                     emailVerificationToken: ''
                 },
-                { upsert: true, new: true, setDefaultsOnInsert: true }
+                { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
             );
         }
 

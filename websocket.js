@@ -11,6 +11,11 @@ const roomService = require('./services/roomService');
 const streamHistoryService = require('./services/streamHistoryService');
 const bilingualRoomRefreshService = require('./services/bilingualRoomRefreshService');
 const { allowedOrigins } = require('./config/cors');
+const {
+  isSameUserId,
+  isHostOnlineInConnections,
+  buildActiveMembersList,
+} = require('./services/watchPartyPresenceUtils');
 
 function deriveWsServerOrigin(socket, room = null) {
   if (process.env.PUBLIC_SERVER_URL) {
@@ -296,24 +301,19 @@ function initializeWebSocket(server) {
 
       // Get updated member count
       const memberCount = await roomService.getRoomMembers(roomId);
-      const isUserHost = room.host_id === socket.userId;
+      const isUserHost = isSameUserId(room.host_id, socket.userId);
+      const membersList = buildActiveMembersList(roomConns, room.host_id);
+      const hostOnline = isHostOnlineInConnections(roomConns, room.host_id);
 
-      // Extract list of active room members from roomConnections Map
-      const membersList = [];
-      if (roomConns) {
-        roomConns.forEach((conn, uid) => {
-          membersList.push({
-            user_id: uid,
-            username: conn.username,
-            avatar: conn.avatar || '',
-            is_host: room.host_id === uid,
-          });
-        });
+      let effectiveStatus = room.status;
+      if (!hostOnline && effectiveStatus === 'PLAYING') {
+        await roomService.updateStatus(roomId, 'PAUSED');
+        effectiveStatus = 'PAUSED';
       }
 
       // Send room status to the joining user
       const roomStatus = {
-        status: room.status,
+        status: effectiveStatus,
         position_sec: room.current_pos,
         force_sync: room.force_sync,
         member_count: memberCount.length,
@@ -321,6 +321,7 @@ function initializeWebSocket(server) {
         title: room.title,
         host_name: room.host_name,
         is_host: isUserHost,
+        host_online: hostOnline,
         has_password: Boolean(room.has_password),
         pin: isUserHost ? (room.pin || '') : undefined,
         members: membersList,
@@ -345,6 +346,7 @@ function initializeWebSocket(server) {
         avatar: socket.avatar || '',
         member_count: memberCount.length,
         is_host: isUserHost,
+        host_online: hostOnline,
       });
 
       console.log(`[WP] ${socket.username} joined ${roomId} (${joinResult.reason})`);
@@ -382,14 +384,16 @@ function initializeWebSocket(server) {
       const room = await roomService.getRoom(currentRoomId);
       if (!room) return;
 
-      const isUserHost = room.host_id === socket.userId;
+      const isUserHost = isSameUserId(room.host_id, socket.userId);
 
       if (isUserHost) {
         // Host seek → broadcast to all
         await roomService.updatePosition(currentRoomId, position_sec);
         wpNamespace.to(`room:${currentRoomId}`).emit('SEEK', { position_sec });
       } else if (!room.force_sync) {
-        // Viewer seek (only when force_sync is off) → only applies to themselves
+        // Viewer seek (only when force_sync is off AND host is online) → only applies to themselves
+        const roomConns = roomConnections.get(currentRoomId);
+        if (!isHostOnlineInConnections(roomConns, room.host_id)) return;
         socket.emit('SEEK', { position_sec });
       }
       // If force_sync is true and viewer tries to seek → ignore
@@ -530,10 +534,13 @@ function initializeWebSocket(server) {
 
       // Notify remaining members
       const members = await roomService.getRoomMembers(currentRoomId);
+      const room = await roomService.getRoom(currentRoomId);
       wpNamespace.to(`room:${currentRoomId}`).emit('USER_LEFT', {
         user_id: target_user_id,
         username: 'User',
         member_count: members.length,
+        is_host: false,
+        host_online: room ? isHostOnlineInConnections(roomConnections.get(currentRoomId), room.host_id) : true,
       });
     });
 
@@ -646,25 +653,38 @@ function initializeWebSocket(server) {
 
     let leftIntentionally = false;
 
-    socket.on('LEAVE_ROOM', async () => {
+    socket.on('LEAVE_ROOM', async (payload = {}) => {
       if (!currentRoomId) return;
 
+      const roomId = currentRoomId;
+      const roomConns = roomConnections.get(roomId);
+      const existingConn = roomConns?.get(socket.userId);
+      if (existingConn && existingConn.socketId && existingConn.socketId !== socket.id) {
+        socket.leave(`room:${roomId}`);
+        currentRoomId = null;
+        return;
+      }
+
       leftIntentionally = true;
-      console.log(`[WP] ${socket.username} intentionally left ${currentRoomId}`);
+      console.log(`[WP] ${socket.username} intentionally left ${roomId}`);
 
-      // Immediately remove from room (no grace period)
-      await roomService.leaveRoom(currentRoomId, socket.userId);
+      const room = await roomService.getRoom(roomId);
+      const isHostUser = isSameUserId(room?.host_id, socket.userId);
+      let pausePositionSec = room?.current_pos || 0;
+      if (
+        isHostUser &&
+        typeof payload?.position_sec === 'number' &&
+        Number.isFinite(payload.position_sec) &&
+        payload.position_sec >= 0
+      ) {
+        await roomService.updatePosition(roomId, payload.position_sec);
+        pausePositionSec = payload.position_sec;
+      }
 
-      // Notify others
-      const members = await roomService.getRoomMembers(currentRoomId);
-      socket.to(`room:${currentRoomId}`).emit('USER_LEFT', {
-        user_id: socket.userId,
-        username: socket.username,
-        member_count: members.length,
-      });
+      // Immediately remove from room (no grace period) and pause if host left while PLAYING
+      await roomService.leaveRoom(roomId, socket.userId);
 
-      // Clean up connection tracking
-      const roomConns = roomConnections.get(currentRoomId);
+      // Clean up connection tracking BEFORE computing hostOnline
       if (roomConns) {
         const connInfo = roomConns.get(socket.userId);
         if (connInfo) {
@@ -673,11 +693,22 @@ function initializeWebSocket(server) {
         }
         roomConns.delete(socket.userId);
         if (roomConns.size === 0) {
-          roomConnections.delete(currentRoomId);
+          roomConnections.delete(roomId);
         }
       }
 
-      socket.leave(`room:${currentRoomId}`);
+      const hostOnline = isHostOnlineInConnections(roomConnections.get(roomId), room?.host_id);
+      const members = await roomService.getRoomMembers(roomId);
+      socket.to(`room:${roomId}`).emit('USER_LEFT', {
+        user_id: socket.userId,
+        username: socket.username,
+        member_count: members.length,
+        is_host: isHostUser,
+        host_online: hostOnline,
+        ...(isHostUser ? { position_sec: pausePositionSec, status: 'PAUSED' } : {}),
+      });
+
+      socket.leave(`room:${roomId}`);
       currentRoomId = null;
     });
 
@@ -694,31 +725,46 @@ function initializeWebSocket(server) {
         return;
       }
 
-      const roomConns = roomConnections.get(currentRoomId);
+      const roomId = currentRoomId;
+      const roomConns = roomConnections.get(roomId);
       if (!roomConns || !roomConns.has(socket.userId)) return;
 
       const connInfo = roomConns.get(socket.userId);
+      if (connInfo.socketId && connInfo.socketId !== socket.id) {
+        return;
+      }
+
       if (connInfo.heartbeatTimer) clearTimeout(connInfo.heartbeatTimer);
+      connInfo.socketId = null; // Socket is gone BEFORE computing hostOnline
+
+      const room = await roomService.getRoom(roomId);
+      const isHostUser = isSameUserId(room?.host_id, socket.userId);
+      if (isHostUser && room?.status === 'PLAYING') {
+        await roomService.updateStatus(roomId, 'PAUSED');
+      }
 
       // Start grace period (keep slot reserved for reconnection)
-      await roomService.startGracePeriod(currentRoomId, socket.userId);
+      await roomService.startGracePeriod(roomId, socket.userId);
 
       // ★ Immediately notify others that user left (no delay!)
-      const members = await roomService.getRoomMembers(currentRoomId);
-      socket.to(`room:${currentRoomId}`).emit('USER_LEFT', {
+      const members = await roomService.getRoomMembers(roomId);
+      const hostOnline = isHostOnlineInConnections(roomConns, room?.host_id);
+      socket.to(`room:${roomId}`).emit('USER_LEFT', {
         user_id: socket.userId,
         username: socket.username,
         member_count: Math.max(0, members.length - 1), // -1 because user is still in Redis during grace
+        is_host: isHostUser,
+        host_online: hostOnline,
+        ...(isHostUser ? { position_sec: room?.current_pos || 0, status: 'PAUSED' } : {}),
       });
 
       const graceTimer = setTimeout(async () => {
-        await handleGraceExpired(currentRoomId, socket.userId, socket.username);
+        await handleGraceExpired(roomId, socket.userId, socket.username);
       }, GRACE_PERIOD_MS);
 
       connInfo.graceTimer = graceTimer;
-      connInfo.socketId = null; // Socket is gone
 
-      console.log(`[WP] Grace period started for ${socket.username} in ${currentRoomId} (30s)`);
+      console.log(`[WP] Grace period started for ${socket.username} in ${roomId} (30s)`);
     });
   });
 

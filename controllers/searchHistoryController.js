@@ -63,7 +63,7 @@ const syncHistory = async (req, res) => {
           updated_at: new Date(),
         },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
 
     res.json({ ok: true, count: cleaned.length });

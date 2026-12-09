@@ -450,14 +450,21 @@ function inspectPlaylistLines(text, baseUrl) {
   const variantEntries = [];
   const audioTracks = [];
   const mediaSegments = [];
+  const mediaSegmentDurations = [];
   const keyUris = [];
   let discontinuityCount = 0;
   let adjumpCount = 0;
   const hostSet = new Set();
 
   let pendingVariantHeight = null;
+  let pendingSegmentDuration = 0;
   for (const line of lines) {
     if (line.startsWith('#EXT-X-DISCONTINUITY')) discontinuityCount += 1;
+    if (line.startsWith('#EXTINF:')) {
+      const dur = parseFloat(line.slice(8));
+      pendingSegmentDuration = Number.isFinite(dur) && dur > 0 ? dur : 0;
+      continue;
+    }
     if (line.startsWith('#EXT-X-KEY:')) {
       const method = parseHlsAttr(line, 'METHOD').toUpperCase();
       const rawKeyUri = parseHlsAttr(line, 'URI');
@@ -500,8 +507,11 @@ function inspectPlaylistLines(text, baseUrl) {
       variants.push(abs);
       variantEntries.push({ url: abs, height: h });
       pendingVariantHeight = null;
+      pendingSegmentDuration = 0;
     } else {
       mediaSegments.push(abs);
+      mediaSegmentDurations.push(pendingSegmentDuration);
+      pendingSegmentDuration = 0;
     }
   }
 
@@ -517,11 +527,43 @@ function inspectPlaylistLines(text, baseUrl) {
     maxVariantHeight: variantHeights.length ? variantHeights[0] : 0,
     audioTracks,
     mediaSegments,
+    mediaSegmentDurations,
     keyUris,
     discontinuityCount,
     adjumpCount,
     segmentHosts: Array.from(hostSet),
   };
+}
+
+function pickSegmentIndicesForResume(mediaSegments, mediaSegmentDurations, targetSec) {
+  const sec = Number(targetSec) || 0;
+  if (!Array.isArray(mediaSegments) || mediaSegments.length <= 2 || sec <= 15) {
+    return [];
+  }
+  const hasDurations =
+    Array.isArray(mediaSegmentDurations) &&
+    mediaSegmentDurations.length === mediaSegments.length &&
+    mediaSegmentDurations.some((d) => Number(d) > 0);
+  const findIdxAt = (timeSec) => {
+    if (!hasDurations) {
+      return Math.min(mediaSegments.length - 1, Math.max(1, Math.floor(timeSec / 6)));
+    }
+    let acc = 0;
+    for (let i = 0; i < mediaSegments.length; i += 1) {
+      const dur = Number(mediaSegmentDurations[i]) || 6;
+      if (acc + dur > timeSec) return i;
+      acc += dur;
+    }
+    return mediaSegments.length - 1;
+  };
+  const candidates = [findIdxAt(sec), findIdxAt(sec + 20)];
+  const chosen = [];
+  for (const idx of candidates) {
+    if (idx > 0 && idx < mediaSegments.length && !chosen.includes(idx)) {
+      chosen.push(idx);
+    }
+  }
+  return chosen;
 }
 
 const TS_ISO639_AUDIO_BY_ORIG = {
@@ -562,6 +604,107 @@ function computeMpegCrc32(buf) {
 
 function isTsPacketStream(buf) {
   return Buffer.isBuffer(buf) && buf.length >= 188 && buf[0] === 0x47 && (buf.length < 376 || buf[188] === 0x47);
+}
+
+const FMP4_BOX_TYPES = new Set(['ftyp', 'styp', 'moof', 'moov', 'sidx', 'mdat', 'free', 'emsg', 'prft']);
+
+function parseHttpTotalLength(headers = {}) {
+  const cr = String(headers?.['content-range'] || '').trim();
+  if (cr.includes('/')) {
+    const total = Number(cr.split('/').pop());
+    if (Number.isFinite(total) && total > 0) return total;
+  }
+  if (!headers?.['content-encoding']) {
+    const cl = Number(headers?.['content-length']);
+    if (Number.isFinite(cl) && cl > 0) return cl;
+  }
+  return 0;
+}
+
+function findTsSyncOffset(buf, maxScan = 2048) {
+  if (!Buffer.isBuffer(buf) || buf.length < 188) return -1;
+  const limit = Math.min(buf.length - 188, maxScan);
+  for (let k = 0; k <= limit; k += 1) {
+    if (buf[k] !== 0x47) continue;
+    if (k === 0 && (buf.length < 376 || buf[188] === 0x47)) return 0;
+    if (k + 188 < buf.length && buf[k + 188] === 0x47) {
+      if (k + 376 >= buf.length || buf[k + 376] === 0x47) {
+        return k;
+      }
+    }
+  }
+  return -1;
+}
+
+function isFmp4BoxHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 8) return false;
+  const boxSize = buf.readUInt32BE(0);
+  if (boxSize !== 0 && boxSize < 8) return false;
+  const boxType = buf.subarray(4, 8).toString('ascii');
+  return FMP4_BOX_TYPES.has(boxType);
+}
+
+function isTinyImageMagic(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true; // PNG
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true; // JPEG
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return true; // GIF8
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return true; // BM
+  return false;
+}
+
+function isCorruptImageOrNonMediaSegment(buf, contentType = '', { ended = false, totalContentLength = 0 } = {}) {
+  if (ended && (!Buffer.isBuffer(buf) || buf.length === 0)) return true;
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+  if (isFmp4BoxHeader(buf) || findTsSyncOffset(buf) >= 0) return false;
+
+  // WebP image magic (e.g. TikTok CDN replacing dead PNG-TS segments with 72B RIFF...WEBP)
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) {
+    return true;
+  }
+
+  const headText = buf.subarray(0, Math.min(buf.length, 160)).toString('utf8').trimStart();
+  if (/^<(?:!doctype|html|svg|\?xml)\b/i.test(headText) || /^\{\s*"(?:error|code|message)"/i.test(headText)) {
+    return true;
+  }
+
+  const knownTiny = ended || (totalContentLength > 0 && totalContentLength < 4096);
+  if (knownTiny && buf.length < 4096 && (/^image\//i.test(contentType) || isTinyImageMagic(buf))) {
+    return true;
+  }
+
+  return false;
+}
+
+function normalizeProxiedMediaSegment({
+  buf,
+  contentType = '',
+  pathname = '',
+  ended = false,
+  totalContentLength = 0,
+  hasRangeHeader = false,
+} = {}) {
+  if (isCorruptImageOrNonMediaSegment(buf, contentType, { ended, totalContentLength })) {
+    return { corrupt: true, reason: 'Corrupt or non-media image segment' };
+  }
+  if (isFmp4BoxHeader(buf)) {
+    return { corrupt: false, contentType: 'video/mp4', stripOffset: 0, body: buf };
+  }
+  const tsOffset = findTsSyncOffset(buf);
+  if (tsOffset >= 0) {
+    if (tsOffset > 0 && !hasRangeHeader) {
+      return { corrupt: false, contentType: 'video/mp2t', stripOffset: tsOffset, body: buf.subarray(tsOffset) };
+    }
+    return { corrupt: false, contentType: 'video/mp2t', stripOffset: 0, body: buf };
+  }
+  if (/^image\//i.test(contentType) || /\.(?:png|jpe?g)(\?|$)/i.test(pathname)) {
+    return { corrupt: false, contentType: 'video/mp2t', stripOffset: 0, body: buf };
+  }
+  return { corrupt: false, contentType, stripOffset: 0, body: buf };
 }
 
 function parseTsPsiSection(buf, off) {
@@ -1024,19 +1167,29 @@ async function probeStreamHealth({ url, referer = '', serverOrigin, forceProxy =
         `Segment probe (${segMs}ms): HTTP ${segRes.status} | ACAO=${result.segmentAcao} | CT=${result.segmentContentType}${missingCors ? ' -> BẮT BUỘC PROXY' : ''}`,
         { method: 'GET', url: sampleSeg, httpStatus: segRes.status, durationMs: segMs }
       );
-      if (segRes.status === 404 || segRes.status === 410) {
+      const totalSegLen = parseHttpTotalLength(segRes.headers);
+      if (
+        segRes.status === 404 ||
+        segRes.status === 410 ||
+        isCorruptImageOrNonMediaSegment(sampleBuf, result.segmentContentType, {
+          ended: sampleBuf.length < 65536,
+          totalContentLength: totalSegLen,
+        })
+      ) {
         result.segmentDead = true;
       }
+      const tsSyncOff = findTsSyncOffset(sampleBuf);
       if (
         missingCors ||
         manifestMissingCors ||
         /^image\//i.test(result.segmentContentType) ||
-        (/text\/html/i.test(result.segmentContentType) && isTsPacketStream(sampleBuf))
+        (/text\/html/i.test(result.segmentContentType) && tsSyncOff >= 0)
       ) {
         result.needsProxy = true;
       }
 
-      const tsAudit = inspectTsAudioPids(sampleBuf, originalLanguage);
+      const tsAuditBuf = tsSyncOff > 0 ? sampleBuf.subarray(tsSyncOff) : sampleBuf;
+      const tsAudit = inspectTsAudioPids(tsAuditBuf, originalLanguage);
       if (tsAudit?.multiAudioMismatch && tsAudit.chosenAudioPid) {
         result.needsProxy = true;
         result.fixAudioPid = tsAudit.chosenAudioPid;
@@ -3536,7 +3689,7 @@ function sanitizeHttpRangeHeader(rangeHeader) {
   return /^bytes=(?:\d+-\d*|-\d+)(?:\s*,\s*(?:\d+-\d*|-\d+))*$/i.test(clean) ? clean : '';
 }
 
-function peekStreamHead(readable, targetBytes = 376) {
+function peekStreamHead(readable, targetBytes = 376, maxExtendBytes = 2048) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -3558,12 +3711,22 @@ function peekStreamHead(readable, targetBytes = 376) {
       chunks.push(buf);
       total += buf.length;
       if (total >= targetBytes) {
+        const joined = Buffer.concat(chunks);
+        const shouldExtendForImageTsWrapper =
+          maxExtendBytes > targetBytes &&
+          total < maxExtendBytes &&
+          isTinyImageMagic(joined) &&
+          findTsSyncOffset(joined, joined.length) < 0 &&
+          !isFmp4BoxHeader(joined);
+        if (shouldExtendForImageTsWrapper) {
+          return;
+        }
         settled = true;
         cleanup();
         readable.pause();
         readable.once('error', capturePendingError);
         readable.__pendingErrorHandler = capturePendingError;
-        resolve({ headBuf: Buffer.concat(chunks), ended: false });
+        resolve({ headBuf: joined, ended: false });
       }
     };
 
@@ -3800,8 +3963,10 @@ async function proxyHlsAsset({ targetUrl, customRef, fixAudioPid = 0, serverOrig
     proxyRes.data && typeof proxyRes.data.on === 'function' && typeof proxyRes.data.pipe === 'function'
   );
 
+  const totalContentLength = parseHttpTotalLength(proxyRes.headers);
+
   if (isReadableStream && !needsFullBuffer) {
-    const { headBuf, ended } = await peekStreamHead(proxyRes.data, 376);
+    const { headBuf, ended } = await peekStreamHead(proxyRes.data, 376, 2048);
     const headAscii = headBuf.subarray(0, Math.min(headBuf.length, 512)).toString('utf-8');
 
     if (proxyRes.status === 200 && (/mpegurl/i.test(contentType) || headAscii.includes('#EXTM3U'))) {
@@ -3826,6 +3991,8 @@ async function proxyHlsAsset({ targetUrl, customRef, fixAudioPid = 0, serverOrig
     }
 
     let isCacheableSegment = proxyRes.status === 200 || proxyRes.status === 206;
+    let effectiveHeadBuf = headBuf;
+    let stripOffset = 0;
     if (/text\/vtt|application\/x-subrip|text\/srt/i.test(contentType) || /^\uFEFF?\s*WEBVTT\b/i.test(headAscii)) {
       const fullBuf = ended ? headBuf : await drainStreamWithHead(proxyRes.data, headBuf);
       const expectedLen = !proxyRes.headers?.['content-encoding'] ? Number(proxyRes.headers?.['content-length']) : 0;
@@ -3838,9 +4005,27 @@ async function proxyHlsAsset({ targetUrl, customRef, fixAudioPid = 0, serverOrig
         pathname: parsed.pathname,
         contentType,
       });
-    } else if (/^image\//i.test(contentType) || /\.(?:png|jpe?g)(\?|$)/i.test(parsed.pathname) || isTsPacketStream(headBuf)) {
-      // Disguised MPEG-TS segments (used by streamvsmov / hscow / lightspeed / neocdn1 CDNs) need video/mp2t
-      contentType = 'video/mp2t';
+    } else {
+      const normalized = normalizeProxiedMediaSegment({
+        buf: headBuf,
+        contentType,
+        pathname: parsed.pathname,
+        ended,
+        totalContentLength,
+        hasRangeHeader: Boolean(forwardRange),
+      });
+      if (normalized.corrupt) {
+        if (proxyRes.data.__pendingErrorHandler) {
+          proxyRes.data.removeListener('error', proxyRes.data.__pendingErrorHandler);
+          proxyRes.data.__pendingErrorHandler = null;
+        }
+        if (typeof proxyRes.data.on === 'function') proxyRes.data.on('error', () => {});
+        if (typeof proxyRes.data.destroy === 'function') proxyRes.data.destroy();
+        throw Object.assign(new Error(normalized.reason), { status: 502 });
+      }
+      contentType = normalized.contentType;
+      effectiveHeadBuf = normalized.body;
+      stripOffset = normalized.stripOffset;
     }
 
     if (proxyRes.headers?.['content-range']) {
@@ -3850,7 +4035,12 @@ async function proxyHlsAsset({ targetUrl, customRef, fixAudioPid = 0, serverOrig
       headers['Accept-Ranges'] = String(proxyRes.headers['accept-ranges']);
     }
     if (!proxyRes.headers?.['content-encoding'] && /^\d+$/.test(String(proxyRes.headers?.['content-length'] || ''))) {
-      headers['Content-Length'] = String(proxyRes.headers['content-length']);
+      const upstreamLen = Number(proxyRes.headers['content-length']);
+      if (stripOffset > 0 && upstreamLen > stripOffset) {
+        headers['Content-Length'] = String(upstreamLen - stripOffset);
+      } else {
+        headers['Content-Length'] = String(proxyRes.headers['content-length']);
+      }
     }
 
     if (ended) {
@@ -3858,7 +4048,7 @@ async function proxyHlsAsset({ targetUrl, customRef, fixAudioPid = 0, serverOrig
         status: proxyRes.status,
         contentType,
         headers,
-        body: headBuf,
+        body: effectiveHeadBuf,
         isCacheableSegment,
       };
     }
@@ -3869,7 +4059,7 @@ async function proxyHlsAsset({ targetUrl, customRef, fixAudioPid = 0, serverOrig
       headers,
       body: null,
       stream: proxyRes.data,
-      headChunk: headBuf,
+      headChunk: effectiveHeadBuf,
       isCacheableSegment,
     };
   }
@@ -3898,9 +4088,21 @@ async function proxyHlsAsset({ targetUrl, customRef, fixAudioPid = 0, serverOrig
       contentType,
     });
   } else {
-    if (/^image\//i.test(contentType) || /\.(?:png|jpe?g)(\?|$)/i.test(parsed.pathname) || isTsPacketStream(body)) {
-      // Disguised MPEG-TS segments (used by streamvsmov / hscow / lightspeed / neocdn1 CDNs) need video/mp2t
-      contentType = 'video/mp2t';
+    const normalized = normalizeProxiedMediaSegment({
+      buf: body,
+      contentType,
+      pathname: parsed.pathname,
+      ended: true,
+      totalContentLength: totalContentLength || body.length,
+      hasRangeHeader: Boolean(forwardRange),
+    });
+    if (normalized.corrupt) {
+      throw Object.assign(new Error(normalized.reason), { status: 502 });
+    }
+    contentType = normalized.contentType;
+    body = normalized.body;
+    if (normalized.stripOffset > 0) {
+      bodyModified = true;
     }
     if (cleanApid > 0) {
       body = rewriteTsPmtAudioPid(body, cleanApid);
@@ -3933,6 +4135,12 @@ module.exports = {
   buildProxyUrl,
   probeStreamHealth,
   inspectPlaylistLines,
+  pickSegmentIndicesForResume,
+  parseHttpTotalLength,
+  findTsSyncOffset,
+  isFmp4BoxHeader,
+  isCorruptImageOrNonMediaSegment,
+  normalizeProxiedMediaSegment,
   getPublicProbeOrigin,
   isCorsAllowedForOrigin,
   PROVIDER_HANDLERS,

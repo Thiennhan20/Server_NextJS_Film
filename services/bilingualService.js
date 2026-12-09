@@ -5,6 +5,9 @@ const {
   resolveTmdbContext,
   buildProxyUrl,
   inspectPlaylistLines,
+  pickSegmentIndicesForResume,
+  parseHttpTotalLength,
+  isCorruptImageOrNonMediaSegment,
   getPublicProbeOrigin,
   isCorsAllowedForOrigin,
   PROVIDER_HANDLERS,
@@ -1208,8 +1211,10 @@ function scoreStreamCandidate(entry) {
     if (matchesOrigAudio) score += 15;
   }
 
-  if (orig === 'ja' && host.includes('cursed.st') && variantCount < 2) {
-    score -= 5;
+  const segHosts = Array.isArray(h.segmentHosts) ? h.segmentHosts : [];
+  const usesTtcdnSegments = segHosts.some((sh) => /ttcdn-us\.com|oec-general/i.test(sh));
+  if (variantCount < 2 && (host.includes('cursed.st') || usesTtcdnSegments)) {
+    score -= 15;
   }
 
   return score;
@@ -2443,18 +2448,74 @@ function buildQuickProbeHeaders(referer = '') {
   return headers;
 }
 
-async function probeQuickStreamAsset(assetUrl, { headers, timeout = 1500, responseType = 'stream', probeOrigin = '', checkCors = false } = {}) {
+async function readQuickProbeSample(data, maxBytes = 512, timeoutMs = 1200) {
+  if (!data) return { buf: Buffer.alloc(0), ended: false };
+  if (Buffer.isBuffer(data)) return { buf: data.subarray(0, maxBytes), ended: data.length < maxBytes };
+  if (typeof data === 'string') {
+    const b = Buffer.from(data, 'utf8');
+    return { buf: b.subarray(0, maxBytes), ended: b.length < maxBytes };
+  }
+  if (
+    typeof data.on !== 'function' ||
+    typeof data.once !== 'function' ||
+    typeof data.removeListener !== 'function'
+  ) {
+    if (typeof data.destroy === 'function') data.destroy();
+    return { buf: Buffer.alloc(0), ended: false };
+  }
+  return new Promise((resolve) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = (ended) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      data.removeListener('data', onData);
+      data.removeListener('end', onEnd);
+      data.removeListener('error', onErr);
+      data.on('error', () => {});
+      if (typeof data.destroy === 'function') data.destroy();
+      const joined = Buffer.concat(chunks);
+      resolve({ buf: joined.subarray(0, maxBytes), ended });
+    };
+    const onData = (chunk) => {
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      chunks.push(b);
+      total += b.length;
+      if (total >= maxBytes) finish(false);
+    };
+    const onEnd = () => finish(true);
+    const onErr = () => finish(false);
+    const timer = setTimeout(() => finish(false), Math.max(200, timeoutMs));
+    data.on('data', onData);
+    data.once('end', onEnd);
+    data.once('error', onErr);
+  });
+}
+
+async function probeQuickStreamAsset(
+  assetUrl,
+  { headers, timeout = 1500, responseType = 'stream', probeOrigin = '', checkCors = false, checkMediaBytes = true } = {}
+) {
   const res = await requestPublicUrl(assetUrl, {
     headers: { ...headers, Range: 'bytes=0-511' },
     timeout,
     responseType,
     validateStatus: () => true,
   }, true);
-  if (res?.data && typeof res.data.destroy === 'function') {
-    res.data.on('error', () => {});
+  let ok = res.status >= 200 && res.status < 300;
+  if (ok && checkMediaBytes) {
+    const { buf: sampleBuf, ended } = await readQuickProbeSample(res?.data, 512, timeout);
+    const totalContentLength = parseHttpTotalLength(res?.headers);
+    const ct = res?.headers?.['content-type'] || '';
+    if (isCorruptImageOrNonMediaSegment(sampleBuf, ct, { ended, totalContentLength })) {
+      ok = false;
+    }
+  } else if (res?.data && typeof res.data.destroy === 'function') {
+    if (typeof res.data.on === 'function') res.data.on('error', () => {});
     res.data.destroy();
   }
-  const ok = res.status >= 200 && res.status < 300;
   const corsBlocked =
     ok &&
     checkCors &&
@@ -2464,7 +2525,12 @@ async function probeQuickStreamAsset(assetUrl, { headers, timeout = 1500, respon
   return { ok, corsBlocked };
 }
 
-async function quickProbeSavedVideo(rawUrl, referer = '', originalLanguage = '', { needsProxy: savedNeedsProxy = true } = {}) {
+async function quickProbeSavedVideo(
+  rawUrl,
+  referer = '',
+  originalLanguage = '',
+  { needsProxy: savedNeedsProxy = true, savedTime = 0 } = {}
+) {
   const failResult = { ok: false, needsProxy: Boolean(savedNeedsProxy) };
   if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return failResult;
   const probeOrigin = getPublicProbeOrigin();
@@ -2546,14 +2612,27 @@ async function quickProbeSavedVideo(rawUrl, referer = '', originalLanguage = '',
     }
 
     const firstKeyUri = Array.isArray(mediaInspection.keyUris) ? mediaInspection.keyUris[0] : '';
-    const probeTasks = [
-      probeQuickStreamAsset(targetUri, {
+    const resumeIndices = pickSegmentIndicesForResume(
+      mediaInspection.mediaSegments,
+      mediaInspection.mediaSegmentDurations,
+      savedTime
+    );
+    const segmentProbeUris = [targetUri];
+    for (const idx of resumeIndices) {
+      const segUri = mediaInspection.mediaSegments[idx];
+      if (segUri && !segmentProbeUris.includes(segUri)) {
+        segmentProbeUris.push(segUri);
+      }
+    }
+    const probeTasks = segmentProbeUris.map((segUri) =>
+      probeQuickStreamAsset(segUri, {
         headers: activeHeaders,
         timeout: 1600,
         probeOrigin,
         checkCors: !effectiveNeedsProxy,
-      }),
-    ];
+        checkMediaBytes: true,
+      })
+    );
     if (firstKeyUri) {
       probeTasks.push(
         probeQuickStreamAsset(firstKeyUri, {
@@ -2561,6 +2640,7 @@ async function quickProbeSavedVideo(rawUrl, referer = '', originalLanguage = '',
           timeout: 1400,
           probeOrigin,
           checkCors: !effectiveNeedsProxy,
+          checkMediaBytes: false,
         })
       );
     }
@@ -2732,7 +2812,7 @@ function buildReusableSavedSubRun(savedVi, savedEn, cleanOrigin) {
  * 3. Refresh targeted saved/hinted provider (~1.5-3s), reusing live saved subs first when available.
  * 4. Fall back to full resolveBilingualSources(), reusing TMDB context & clean Step 3 runs.
  */
-async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, episode = 1, savedMeta, serverOrigin, forceRefresh = false }) {
+async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, episode = 1, savedMeta, serverOrigin, forceRefresh = false, savedTime = 0 }) {
   const startedAt = Date.now();
   const mediaType = type === 'tv' ? 'tv' : 'movie';
   const cleanId = String(tmdbId || '').trim();
@@ -2795,6 +2875,7 @@ async function quickCheckBilingualSource({ type = 'movie', tmdbId, season = 1, e
           ? Promise.resolve({ ok: false, needsProxy: Boolean(savedMeta.needsProxy) })
           : quickProbeSavedVideo(rawUrl, referer, savedMeta.originalLanguage || '', {
               needsProxy: Boolean(savedMeta.needsProxy),
+              savedTime,
             }),
         quickProbeSavedSub(savedVi),
         quickProbeSavedSub(savedEn),
