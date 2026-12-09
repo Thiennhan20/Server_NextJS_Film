@@ -14,7 +14,7 @@ const defaultOrigins = [
   'https://www.entn.win',
   'https://enterntn.duckdns.org',
   'https://www.enterntn.duckdns.org',
-  'https://p01--game-app--znbny2j8c2gp.code.run'
+  'https://game-realtime.onrender.com'
 ];
 
 // Append process.env.CLIENT_URL if provided
